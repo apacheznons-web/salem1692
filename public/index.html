@@ -416,11 +416,181 @@
     .screen-phase { display: none; }
     .screen-phase.active { display: flex; animation: smoothFade 0.35s ease forwards; }
     @keyframes smoothFade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    /* Compact desktop pods when 7+ players or medium desktop width */
+    #court-players-board.compact-pods .tryal-card-tts,
+    #court-players-board.compact-pods .tryal-card-revealed-tts,
+    #court-players-board.compact-pods .townhall-card-tts {
+      width: 36px;
+      height: 54px;
+    }
+
+    @media (min-width: 900px) and (max-width: 1180px) {
+      .tabletop-surface {
+        height: 580px;
+      }
+      .tryal-card-tts,
+      .tryal-card-revealed-tts,
+      .townhall-card-tts {
+        width: 38px;
+        height: 58px;
+      }
+    }
+
+    /* Mobile & Tablet Responsive Tabletop (prevents Tryal cards & pods from overlapping) */
+    @media (max-width: 899px) {
+      .tts-room-viewport {
+        perspective: none;
+        padding: 2px 0;
+      }
+
+      .tabletop-surface {
+        height: auto;
+        min-height: 0;
+        transform: none;
+        transform-style: flat;
+        border-radius: 20px;
+        border-width: 4px;
+        padding: 10px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-shadow:
+          inset 0 0 50px rgba(0, 0, 0, 0.9),
+          0 12px 24px rgba(0, 0, 0, 0.85),
+          0 4px 0 #140a05;
+      }
+
+      .tabletop-surface::before {
+        border-radius: 16px;
+      }
+
+      .tabletop-top-bar {
+        position: static !important;
+        inset: auto !important;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+        pointer-events: auto;
+      }
+
+      .tabletop-top-bar #live-court-log-banner {
+        max-width: 100%;
+        white-space: normal;
+        text-align: center;
+        border-radius: 12px;
+      }
+
+      .tabletop-top-bar .active-turn-pill {
+        margin-left: 0;
+      }
+
+      .ghost-seat-slot {
+        display: none !important;
+      }
+
+      .tabletop-center-props {
+        position: static !important;
+        inset: auto !important;
+        width: 100%;
+        pointer-events: auto;
+      }
+
+      .tabletop-center-inner {
+        padding: 6px 10px !important;
+        gap: 8px !important;
+        background: rgba(0, 0, 0, 0.3);
+        border: 1px solid rgba(212, 175, 55, 0.2);
+        border-radius: 14px;
+        transform: scale(0.86);
+        transform-origin: center;
+        margin: -6px 0;
+      }
+
+      #court-players-board {
+        position: static !important;
+        inset: auto !important;
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 8px;
+        width: 100%;
+        pointer-events: auto;
+      }
+
+      .player-pod-item {
+        position: relative !important;
+        left: auto !important;
+        top: auto !important;
+        transform: none !important;
+        width: 100%;
+        background: rgba(12, 6, 3, 0.48);
+        border: 1px solid rgba(212, 175, 55, 0.18);
+        border-radius: 12px;
+        padding: 8px 6px;
+      }
+
+      .player-pod-cards-box {
+        width: 100%;
+        max-width: 100%;
+        justify-content: center;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+
+      .player-tryals-row {
+        flex-wrap: nowrap;
+        gap: 3px;
+      }
+
+      .tryal-card-tts,
+      .tryal-card-revealed-tts,
+      .townhall-card-tts {
+        width: 38px;
+        height: 56px;
+        flex-shrink: 0;
+      }
+
+      .blue-card-tts,
+      .green-card-tts {
+        width: 36px;
+        height: 48px;
+        flex-shrink: 0;
+      }
+    }
+
+    @media (min-width: 600px) and (max-width: 899px) {
+      #court-players-board {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .tryal-card-tts,
+      .tryal-card-revealed-tts,
+      .townhall-card-tts {
+        width: 35px;
+        height: 52px;
+      }
+    }
+
+    @media (max-width: 400px) {
+      .tryal-card-tts,
+      .tryal-card-revealed-tts,
+      .townhall-card-tts {
+        width: 34px;
+        height: 50px;
+      }
+
+      .salem-hand-card {
+        width: calc(50% - 6px);
+        min-width: 120px;
+        height: 114px;
+      }
+    }
   </style>
 </head>
 <body class="flex flex-col justify-between min-h-screen">
 
-  <header class="w-full max-w-7xl mx-auto px-5 py-2 flex items-center justify-between z-30 bg-[#110805]/95 border-b-2 border-[#5c3c18] shadow-xl">
+  <header class="w-full max-w-7xl mx-auto px-3 md:px-5 py-2 flex flex-wrap items-center justify-between gap-2 z-30 bg-[#110805]/95 border-b-2 border-[#5c3c18] shadow-xl">
     <div class="flex items-center gap-3">
       <div class="w-9 h-9 rounded-lg bg-gradient-to-b from-amber-600 to-amber-950 flex items-center justify-center font-medieval font-black text-amber-100 text-xs shadow-inner border border-amber-400/50">1692</div>
       <div>
@@ -429,7 +599,7 @@
         </h1>
       </div>
     </div>
-    <div class="flex items-center gap-2.5">
+    <div class="flex flex-wrap items-center gap-1.5 md:gap-2.5">
       <span id="hud-witch-indicator" class="text-xs font-cinzel px-3 py-1 rounded bg-rose-950 border border-rose-500/60 text-rose-200 font-bold hidden shadow-lg animate-pulse">🧙‍♀️ สถานะ: แม่มด</span>
       <span id="deck-counter-badge" class="text-xs font-cinzel px-3 py-1 rounded bg-black/70 border border-amber-600/40 text-amber-300 font-bold hidden"></span>
       <span id="discard-counter-badge" class="text-xs font-cinzel px-3 py-1 rounded bg-black/70 border border-stone-600/50 text-stone-300 font-bold hidden"></span>
@@ -544,14 +714,14 @@
       <div class="tts-room-viewport">
         <div class="tabletop-surface" id="tts-table-surface">
           
-          <div class="absolute top-3 left-6 right-6 flex justify-between items-center gap-2 z-30 pointer-events-none">
+          <div class="tabletop-top-bar absolute top-3 left-6 right-6 flex justify-between items-center gap-2 z-30 pointer-events-none">
             <div id="target-mode-indicator" onclick="resetCardSelection()" title="คลิกเพื่อยกเลิกการเลือกการ์ด" class="hidden font-cinzel text-amber-100 bg-rose-950/95 hover:bg-rose-900 border-2 border-amber-400 px-4 py-1 rounded-full animate-pulse shadow-2xl text-xs pointer-events-auto cursor-pointer">
               🎯 คลิกเลือกผู้เล่นรอบโต๊ะที่ต้องการร่ายการ์ดใส่
             </div>
             <div id="live-court-log-banner" class="bg-black/75 border border-amber-500/30 px-3.5 py-1 rounded-full text-[11px] text-stone-200 truncate max-w-md shadow-lg">
               📜 ศาลไต่สวนเซเลมเริ่มต้นขึ้นแล้ว... (คลิกที่การ์ดตัวละครสีทองข้างไพ่เพื่ออ่านสกิลได้)
             </div>
-            <div class="flex items-center gap-2 ml-auto bg-black/75 px-3.5 py-1 rounded-full border border-amber-500/40 shadow-lg pointer-events-auto">
+            <div class="active-turn-pill flex items-center gap-2 ml-auto bg-black/75 px-3.5 py-1 rounded-full border border-amber-500/40 shadow-lg pointer-events-auto">
               <span class="text-amber-500/80 font-fell text-xs">Active Turn:</span>
               <span id="court-active-player-name" class="text-amber-200 font-cinzel font-bold text-xs">-</span>
             </div>
@@ -570,8 +740,8 @@
             <div class="ghost-card">TRYAL</div><div class="ghost-card">TRYAL</div><div class="ghost-card">TRYAL</div><div class="ghost-card">TRYAL</div><div class="ghost-card">TRYAL</div>
           </div>
 
-          <div class="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
-            <div class="relative flex items-center justify-center gap-3 px-8 py-5 rounded-3xl">
+          <div class="tabletop-center-props absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
+            <div class="tabletop-center-inner relative flex items-center justify-center gap-3 px-8 py-5 rounded-3xl">
               
               <div class="w-14 h-20 rounded bg-gradient-to-b from-[#f5deb3] to-[#c89d54] border-2 border-[#5c3310] shadow-2xl flex flex-col items-center justify-between p-1.5 text-center transform -rotate-12 -translate-x-2">
                 <span class="text-[7px] font-cinzel font-black text-[#3b1d06] leading-tight tracking-tighter">TOWN<br>HALL</span>
@@ -1606,6 +1776,8 @@
         const total = players.length;
         if (total === 0) return;
 
+        board.classList.toggle('compact-pods', total >= 7);
+
         const showChar = room.options && room.options.useCharacterAbilities;
         const myIndex = players.findIndex(p => p && p.socketId === myId);
         const baseIndex = myIndex !== -1 ? myIndex : 0;
@@ -1619,8 +1791,8 @@
           const angleDeg = 90 + (relativeIdx * (360 / total));
           const angleRad = angleDeg * (Math.PI / 180);
 
-          const rx = 39;
-          const ry = 36;
+          const rx = total >= 7 ? 41 : 39;
+          const ry = total >= 7 ? 38 : 36;
           const leftPct = 50 + rx * Math.cos(angleRad);
           const topPct = 50 + ry * Math.sin(angleRad);
 
@@ -1673,7 +1845,7 @@
             <div id="player-pod-${p.socketId}" 
                  onclick="handlePodClick('${p.socketId}', '${safeName}')" 
                  style="left: ${leftPct}%; top: ${topPct}%; transform: translate(-50%, -50%);"
-                 class="absolute flex flex-col items-center transition-all pointer-events-auto ${!p.isAlive ? 'opacity-35 grayscale' : ''} cursor-pointer group">
+                 class="player-pod-item absolute flex flex-col items-center transition-all pointer-events-auto ${!p.isAlive ? 'opacity-35 grayscale' : ''} cursor-pointer group">
               
               <div class="tts-player-tag mb-1" style="background-color: ${playerColor.color};">
                 <span>${escapeHtml(p.name || 'Unknown')}</span>
@@ -1683,9 +1855,9 @@
                 </span>
               </div>
 
-              ${blueCardsHTML ? `<div class="flex items-center gap-1 mb-1">${blueCardsHTML}</div>` : ''}
+              ${blueCardsHTML ? `<div class="flex flex-wrap justify-center items-center gap-1 mb-1">${blueCardsHTML}</div>` : ''}
 
-              <div class="flex items-center gap-1.5 p-1.5 rounded-lg bg-black/45 border border-white/10 shadow-2xl ${isCurrent ? 'ring-2 ring-amber-400' : ''}">
+              <div class="player-pod-cards-box flex items-center gap-1.5 p-1.5 rounded-lg bg-black/45 border border-white/10 shadow-2xl ${isCurrent ? 'ring-2 ring-amber-400' : ''}">
                 
                 ${showChar ? `
                   <div class="townhall-card-tts" 
@@ -1697,7 +1869,7 @@
                   </div>
                 ` : ''}
 
-                <div class="flex items-center gap-1 pb-1 border-b-[3px]" style="border-color: ${playerColor.color};">
+                <div class="player-tryals-row flex items-center gap-1 pb-1 border-b-[3px]" style="border-color: ${playerColor.color};">
                   ${tryalsHTML}
                 </div>
 
