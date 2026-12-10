@@ -1330,8 +1330,19 @@
       return { baseChar: player.char, effectiveChar: player.char, copiedFrom: null };
     }
 
-    const SESSION_STORAGE_KEY = 'salem1692_session_v1';
-    const NAME_STORAGE_KEY = 'salem1692_player_name_v1';
+    const TAB_SESSION_KEY = 'salem1692_tab_session_v2';
+    const TAB_NAME_KEY = 'salem1692_tab_player_name_v2';
+
+    // ล้างค่า localStorage ตัวเก่าที่เคยแชร์ข้ามแท็บทิ้งทันที เพื่อไม่ให้แท็บตีกัน
+    try {
+      localStorage.removeItem('salem1692_session_v1');
+    } catch (e) {}
+
+    // สร้างรหัสประจำแท็บ (window.name จะคงอยู่แม้กด F5 หรือจอมือถือดับแล้วโหลดใหม่ แต่จะเป็นค่าว่างเสมอเมื่อเปิดแท็บใหม่หรือ Duplicate Tab)
+    if (!window.name || !window.name.startsWith('salem_tab_')) {
+      window.name = 'salem_tab_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+    }
+    const CURRENT_TAB_ID = window.name;
 
     const socket = io({
       reconnection: true,
@@ -1378,10 +1389,15 @@
 
     function loadSavedSession() {
       try {
-        const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+        const raw = sessionStorage.getItem(TAB_SESSION_KEY);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.roomCode && parsed.playerId && parsed.sessionToken) {
+        // หากเกิดจากการกด Duplicate Tab ค่า tabId จะไม่ตรงกับ window.name ของแท็บใหม่ ให้แยกเป็นคนละไอดีทันที
+        if (!parsed || parsed.tabId !== CURRENT_TAB_ID) {
+          sessionStorage.removeItem(TAB_SESSION_KEY);
+          return null;
+        }
+        if (parsed.roomCode && parsed.playerId && parsed.sessionToken) {
           return parsed;
         }
       } catch (e) {}
@@ -1390,7 +1406,8 @@
 
     function saveSession(roomCode, playerId, sessionToken, playerName) {
       try {
-        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+        sessionStorage.setItem(TAB_SESSION_KEY, JSON.stringify({
+          tabId: CURRENT_TAB_ID,
           roomCode,
           playerId,
           sessionToken,
@@ -1401,20 +1418,21 @@
 
     function clearSavedSession() {
       try {
-        localStorage.removeItem(SESSION_STORAGE_KEY);
+        sessionStorage.removeItem(TAB_SESSION_KEY);
       } catch (e) {}
     }
 
     function savePlayerNamePref(name) {
       try {
-        if (name) localStorage.setItem(NAME_STORAGE_KEY, name);
+        if (name) sessionStorage.setItem(TAB_NAME_KEY, name);
       } catch (e) {}
     }
 
-    // โหลดชื่อผู้เล่นเดิมที่เคยกรอกไว้
+    // โหลดชื่อผู้เล่นเดิมเฉพาะของแท็บนี้เท่านั้น (เปิดแท็บใหม่จะได้ช่องว่างพร้อมกรอกชื่อคนใหม่)
     (function prefillSavedPlayerName() {
       try {
-        const savedName = localStorage.getItem(NAME_STORAGE_KEY);
+        const savedSession = loadSavedSession();
+        const savedName = (savedSession && savedSession.playerName) || sessionStorage.getItem(TAB_NAME_KEY);
         const inp = document.getElementById('player-name-inp');
         if (savedName && inp && !inp.value) inp.value = savedName;
       } catch (e) {}
@@ -1452,17 +1470,28 @@
     }
 
     function attemptAutoRejoin(force = false) {
-      const saved = loadSavedSession();
-      if (!saved || !socket.connected) return false;
+      if (!socket.connected) return false;
+      let targetRoom = currentRoomCode;
+      let targetPlayerId = myId;
+      let targetToken = mySessionToken;
+
+      if (!targetRoom || !targetPlayerId || !targetToken) {
+        const saved = loadSavedSession();
+        if (!saved) return false;
+        targetRoom = saved.roomCode;
+        targetPlayerId = saved.playerId;
+        targetToken = saved.sessionToken;
+      }
+
       const now = Date.now();
       if (!force && now - lastRejoinEmitAt < 800) return false;
       lastRejoinEmitAt = now;
-      myId = saved.playerId;
-      mySessionToken = saved.sessionToken;
+      myId = targetPlayerId;
+      mySessionToken = targetToken;
       socket.emit('rejoin_room', {
-        roomCode: saved.roomCode,
-        playerId: saved.playerId,
-        sessionToken: saved.sessionToken
+        roomCode: targetRoom,
+        playerId: targetPlayerId,
+        sessionToken: targetToken
       });
       return true;
     }
@@ -1575,6 +1604,7 @@
       clearSavedSession();
       releaseScreenWakeLock();
       currentRoomCode = '';
+      myId = socket.id || '';
       mySessionToken = '';
       isHost = false;
       resetPlayStateForLobby();
@@ -1636,10 +1666,9 @@
 
     socket.on('connect', () => {
       setReconnectingBadge(false);
-      const saved = loadSavedSession();
-      if (saved) {
+      if ((currentRoomCode && myId && mySessionToken) || loadSavedSession()) {
         attemptAutoRejoin(true);
-      } else if (!myId) {
+      } else {
         myId = socket.id;
       }
     });
@@ -1887,14 +1916,12 @@
           btn.disabled = true;
           btn.className = "w-full py-3.5 bg-stone-950 text-stone-600 font-cinzel font-bold text-sm rounded-lg border border-stone-800 cursor-not-allowed";
           btn.innerText = `รอสหายอีก ${3 - count} คน (ขั้นต่ำ 3 คน)`;
-        } else if (offlineCount > 0) {
-          btn.disabled = false;
-          btn.className = "w-full py-3.5 bg-amber-950/90 text-amber-200 font-cinzel font-bold text-xs rounded-lg border border-amber-500/50 cursor-pointer";
-          btn.innerText = `⚠️ มีผู้เล่นพับจอ/ออฟไลน์ (${offlineCount} คน) — รอเชื่อมต่อกลับหรือกดเตะก่อนเปิดศาล`;
         } else {
           btn.disabled = false;
           btn.className = "w-full py-3.5 bg-gradient-to-r from-amber-700 to-rose-900 text-stone-950 font-cinzel font-black text-sm rounded-lg cursor-pointer shadow-xl";
-          btn.innerText = `⚖️ เปิดศาลพิจารณาคดี (${count} คน)`;
+          btn.innerText = offlineCount > 0
+            ? `⚖️ เปิดศาลพิจารณาคดี (${count} คน • พับจอ ${offlineCount} คน)`
+            : `⚖️ เปิดศาลพิจารณาคดี (${count} คน)`;
         }
       } else if (btn) {
         btn.disabled = true;
