@@ -600,10 +600,12 @@
       </div>
     </div>
     <div class="flex flex-wrap items-center gap-1.5 md:gap-2.5">
+      <span id="hud-conn-badge" class="text-xs font-cinzel px-2.5 py-1 rounded bg-amber-950 border border-amber-400/70 text-amber-200 font-bold hidden shadow-lg animate-pulse">🔄 กำลังเชื่อมต่อศาลใหม่...</span>
       <span id="hud-witch-indicator" class="text-xs font-cinzel px-3 py-1 rounded bg-rose-950 border border-rose-500/60 text-rose-200 font-bold hidden shadow-lg animate-pulse">🧙‍♀️ สถานะ: แม่มด</span>
       <span id="deck-counter-badge" class="text-xs font-cinzel px-3 py-1 rounded bg-black/70 border border-amber-600/40 text-amber-300 font-bold hidden"></span>
       <span id="discard-counter-badge" class="text-xs font-cinzel px-3 py-1 rounded bg-black/70 border border-stone-600/50 text-stone-300 font-bold hidden"></span>
       <span id="hud-phase-txt" class="text-xs font-cinzel px-3 py-1 rounded bg-black/70 border border-amber-600/40 text-amber-300 font-bold tracking-wider">LOBBY</span>
+      <button id="hud-leave-room-btn" onclick="leaveCurrentRoom(true)" class="hidden text-xs font-cinzel px-2.5 py-1 rounded bg-stone-900 hover:bg-rose-950 border border-rose-500/40 text-rose-200 font-bold transition cursor-pointer">🚪 ออกห้อง</button>
     </div>
   </header>
 
@@ -631,7 +633,10 @@
           <div class="flex justify-between items-center pb-3 border-b border-amber-500/20">
             <div>
               <div class="text-[10px] text-amber-400 font-cinzel tracking-widest">COURT INVITATION SEAL</div>
-              <div id="display-room-code" class="text-3xl font-medieval font-black text-amber-300 tracking-widest">----</div>
+              <div class="flex items-center gap-2">
+                <div id="display-room-code" class="text-3xl font-medieval font-black text-amber-300 tracking-widest">----</div>
+                <button onclick="copyRoomCode()" id="btn-copy-room-code" class="px-2 py-1 rounded bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 text-amber-200 text-[10px] font-cinzel cursor-pointer transition" title="คัดลอกรหัสห้อง">📋 คัดลอก</button>
+              </div>
             </div>
             <div class="text-xs font-cinzel px-3.5 py-1.5 rounded-lg bg-black/60 border border-amber-500/30 text-amber-200" id="display-player-count">
               0 / 12 ผู้เล่น
@@ -681,9 +686,14 @@
             <ul id="lobby-players-list" class="space-y-1.5 max-h-36 overflow-y-auto pr-1"></ul>
           </div>
 
-          <button id="btn-start-court" onclick="startCourtGame()" class="w-full py-3.5 bg-stone-900 text-stone-600 font-cinzel font-bold text-sm rounded-lg border border-stone-800 cursor-not-allowed" disabled>
-            รอสหายอย่างน้อย 3 คน
-          </button>
+          <div class="space-y-2">
+            <button id="btn-start-court" onclick="startCourtGame()" class="w-full py-3.5 bg-stone-900 text-stone-600 font-cinzel font-bold text-sm rounded-lg border border-stone-800 cursor-not-allowed" disabled>
+              รอสหายอย่างน้อย 3 คน
+            </button>
+            <button onclick="leaveCurrentRoom(false)" class="w-full py-2 bg-black/50 hover:bg-rose-950/60 text-stone-300 hover:text-rose-200 font-cinzel text-xs rounded-lg border border-white/10 hover:border-rose-500/40 transition cursor-pointer">
+              🚪 ออกจากห้องล็อบบี้นี้
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -710,6 +720,7 @@
 
     <!-- COURT PHASE (3D TABLETOP SIMULATOR LAYOUT) -->
     <section id="phase-court" class="screen-phase flex-col space-y-1.5">
+      <div id="host-offline-bar" class="hidden w-full max-w-[1240px] mx-auto px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-500/50 shadow-xl flex flex-wrap items-center justify-between gap-2 text-xs font-cinzel z-30"></div>
       
       <div class="tts-room-viewport">
         <div class="tabletop-surface" id="tts-table-surface">
@@ -933,9 +944,12 @@
           </div>
         </div>
 
-        <div class="shrink-0 pt-2">
-          <button onclick="location.reload()" class="w-full py-3.5 bg-gradient-to-r from-amber-700 to-rose-900 text-stone-950 font-cinzel font-black text-sm rounded-lg shadow-xl hover:brightness-110 transition cursor-pointer">
-            🚪 ปิดฉากศาลเซเลม (กลับสู่หน้าล็อบบี้)
+        <div class="shrink-0 pt-2 flex flex-col sm:flex-row gap-2.5">
+          <button id="btn-gameover-return-lobby" onclick="requestReturnToLobby()" class="flex-1 py-3.5 bg-gradient-to-r from-amber-600 to-rose-900 text-stone-950 font-cinzel font-black text-sm rounded-lg shadow-xl hover:brightness-110 transition cursor-pointer">
+            🔄 พาทุกคนกลับห้องล็อบบี้เดิม (เล่นตาใหม่)
+          </button>
+          <button id="btn-gameover-leave-room" onclick="leaveCurrentRoom(false)" class="sm:w-48 py-3.5 bg-stone-900 hover:bg-rose-950 text-stone-200 hover:text-rose-200 border border-stone-700 hover:border-rose-500/50 font-cinzel font-bold text-xs rounded-lg shadow transition cursor-pointer">
+            🚪 ออกจากห้อง
           </button>
         </div>
       </div>
@@ -1316,11 +1330,24 @@
       return { baseChar: player.char, effectiveChar: player.char, copiedFrom: null };
     }
 
-    const socket = io();
+    const SESSION_STORAGE_KEY = 'salem1692_session_v1';
+    const NAME_STORAGE_KEY = 'salem1692_player_name_v1';
+
+    const socket = io({
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 500,
+      reconnectionDelayMax: 3000,
+      timeout: 20000
+    });
     let currentRoomCode = '';
     let myId = '';
+    let mySessionToken = '';
     let isHost = false;
     let localRoomState = null;
+    let currentClientPhase = 'LOBBY';
+    let screenWakeLock = null;
+    let lastRejoinEmitAt = 0;
 
     let selectedCardIndex = null;
     let selectedCardName = '';
@@ -1349,18 +1376,328 @@
     let titubaChosenIndices = [];
     let titubaTimerInterval = null;
 
+    function loadSavedSession() {
+      try {
+        const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.roomCode && parsed.playerId && parsed.sessionToken) {
+          return parsed;
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    function saveSession(roomCode, playerId, sessionToken, playerName) {
+      try {
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+          roomCode,
+          playerId,
+          sessionToken,
+          playerName: playerName || ''
+        }));
+      } catch (e) {}
+    }
+
+    function clearSavedSession() {
+      try {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+      } catch (e) {}
+    }
+
+    function savePlayerNamePref(name) {
+      try {
+        if (name) localStorage.setItem(NAME_STORAGE_KEY, name);
+      } catch (e) {}
+    }
+
+    // โหลดชื่อผู้เล่นเดิมที่เคยกรอกไว้
+    (function prefillSavedPlayerName() {
+      try {
+        const savedName = localStorage.getItem(NAME_STORAGE_KEY);
+        const inp = document.getElementById('player-name-inp');
+        if (savedName && inp && !inp.value) inp.value = savedName;
+      } catch (e) {}
+    })();
+
+    // ป้องกันหน้าจอมือถือดับเองระหว่างอยู่ในห้อง/เล่นเกม (Screen Wake Lock API)
+    async function requestScreenWakeLock() {
+      if (!currentRoomCode) return;
+      if (!('wakeLock' in navigator) || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+      if (screenWakeLock && !screenWakeLock.released) return;
+      try {
+        screenWakeLock = await navigator.wakeLock.request('screen');
+        screenWakeLock.addEventListener('release', () => {
+          screenWakeLock = null;
+        });
+      } catch (e) {
+        // เบราว์เซอร์บางรุ่นหรือโหมดประหยัดพลังงานอาจไม่อนุญาต ไม่ต้องแจ้ง error รบกวนผู้เล่น
+      }
+    }
+
+    async function releaseScreenWakeLock() {
+      if (screenWakeLock) {
+        try {
+          await screenWakeLock.release();
+        } catch (e) {}
+        screenWakeLock = null;
+      }
+    }
+
+    function setReconnectingBadge(visible) {
+      const badge = document.getElementById('hud-conn-badge');
+      if (!badge) return;
+      if (visible) badge.classList.remove('hidden');
+      else badge.classList.add('hidden');
+    }
+
+    function attemptAutoRejoin(force = false) {
+      const saved = loadSavedSession();
+      if (!saved || !socket.connected) return false;
+      const now = Date.now();
+      if (!force && now - lastRejoinEmitAt < 800) return false;
+      lastRejoinEmitAt = now;
+      myId = saved.playerId;
+      mySessionToken = saved.sessionToken;
+      socket.emit('rejoin_room', {
+        roomCode: saved.roomCode,
+        playerId: saved.playerId,
+        sessionToken: saved.sessionToken
+      });
+      return true;
+    }
+
+    // เมื่อสลับแอปกลับมาหรือปลดล็อกจอมือถือ ให้บังคับเช็คการเชื่อมต่อและซิงค์สถานะทันที
+    function handleAppResume() {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (currentRoomCode) {
+        requestScreenWakeLock();
+      }
+      const saved = loadSavedSession();
+      if (!saved && !currentRoomCode) return;
+      if (!socket.connected) {
+        setReconnectingBadge(true);
+        socket.connect();
+      } else {
+        attemptAutoRejoin(false);
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        handleAppResume();
+      }
+    });
+    window.addEventListener('pageshow', () => handleAppResume());
+    window.addEventListener('online', () => handleAppResume());
+
     function switchScreen(id) {
       document.querySelectorAll('.screen-phase').forEach(el => el.classList.remove('active'));
       const target = document.getElementById(id);
       if (target) target.classList.add('active');
+      if (id === 'phase-lobby') currentClientPhase = 'LOBBY';
+      else if (id === 'phase-reveal') currentClientPhase = 'REVEAL';
+      else if (id === 'phase-dawn') currentClientPhase = 'DAWN';
+      else if (id === 'phase-court') currentClientPhase = (localRoomState && localRoomState.phase) ? localRoomState.phase : 'COURT';
+      else if (id === 'phase-night') currentClientPhase = 'NIGHT';
+      else if (id === 'phase-confession') currentClientPhase = 'CONFESSION';
+      else if (id === 'phase-gameover') currentClientPhase = 'GAMEOVER';
       if (typeof lucide !== 'undefined') lucide.createIcons();
     }
 
-    socket.on('connect', () => { myId = socket.id; });
+    function clearAllClientTimers() {
+      clearInterval(dawnCountdown);
+      clearInterval(confessionTimer);
+      clearInterval(conspiracyPickInterval);
+      clearInterval(titubaTimerInterval);
+    }
+
+    function hideAllGameModals() {
+      const modalIds = [
+        'conspiracy-cat-modal',
+        'conspiracy-pick-left-modal',
+        'conspiracy-inspect-modal',
+        'charlatan-modal',
+        'gravedigger-modal',
+        'inquisitor-modal',
+        'samuel-discard-modal',
+        'tituba-reorder-modal',
+        'pick-tryal-modal',
+        'curse-select-modal',
+        'confirm-action-modal',
+        'character-info-modal',
+        'peek-my-tryals-modal'
+      ];
+      modalIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('hidden');
+      });
+    }
+
+    function resetPlayStateForLobby() {
+      clearAllClientTimers();
+      hideAllGameModals();
+      resetCardSelection();
+      localRoomState = null;
+
+      const witchChat = document.getElementById('witch-chat-messages');
+      if (witchChat) witchChat.innerHTML = '';
+
+      const banner = document.getElementById('live-court-log-banner');
+      if (banner) {
+        banner.innerText = '📜 ศาลไต่สวนเซเลมเริ่มต้นขึ้นแล้ว... (คลิกที่การ์ดตัวละครสีทองข้างไพ่เพื่ออ่านสกิลได้)';
+      }
+
+      const offlineBar = document.getElementById('host-offline-bar');
+      if (offlineBar) {
+        offlineBar.classList.add('hidden');
+        offlineBar.innerHTML = '';
+      }
+
+      const witchInd = document.getElementById('hud-witch-indicator');
+      if (witchInd) witchInd.classList.add('hidden');
+
+      const deckBadge = document.getElementById('deck-counter-badge');
+      if (deckBadge) deckBadge.classList.add('hidden');
+
+      const discardBadge = document.getElementById('discard-counter-badge');
+      if (discardBadge) discardBadge.classList.add('hidden');
+
+      const phaseTxt = document.getElementById('hud-phase-txt');
+      if (phaseTxt) phaseTxt.innerText = 'LOBBY';
+
+      const centerCatProp = document.getElementById('center-blackcat-prop');
+      if (centerCatProp) centerCatProp.style.opacity = '1';
+    }
+
+    function resetToLoginScreen() {
+      const hadRoom = Boolean(currentRoomCode);
+      clearSavedSession();
+      releaseScreenWakeLock();
+      currentRoomCode = '';
+      mySessionToken = '';
+      isHost = false;
+      resetPlayStateForLobby();
+      setReconnectingBadge(false);
+
+      const leaveBtn = document.getElementById('hud-leave-room-btn');
+      if (leaveBtn) leaveBtn.classList.add('hidden');
+
+      document.getElementById('lobby-waiting-box').classList.add('hidden');
+      document.getElementById('lobby-login-box').classList.remove('hidden');
+      switchScreen('phase-lobby');
+      return hadRoom;
+    }
+
+    function updateHostOptionsPermissions(options) {
+      const optionInputs = [
+        document.getElementById('opt-character-abilities'),
+        document.getElementById('opt-tryal-charlatan'),
+        document.getElementById('opt-tryal-gravedigger'),
+        document.getElementById('opt-tryal-inquisitor'),
+        document.getElementById('opt-tryal-pickpocket')
+      ];
+
+      if (!isHost) {
+        optionInputs.forEach(inp => { if (inp) inp.disabled = true; });
+        const hint = document.getElementById('host-only-hint');
+        if (hint) hint.innerText = "🔒 เฉพาะหัวหน้าห้องที่ปรับแต่งได้";
+      } else {
+        optionInputs.forEach(inp => { if (inp) inp.disabled = false; });
+        const hint = document.getElementById('host-only-hint');
+        if (hint) hint.innerText = "👑 คุณคือหัวหน้าห้อง (ปรับแต่งได้)";
+      }
+
+      if (options) {
+        document.getElementById('opt-character-abilities').checked = Boolean(options.useCharacterAbilities);
+        if (options.specialTryals) {
+          document.getElementById('opt-tryal-charlatan').checked = Boolean(options.specialTryals.charlatan);
+          document.getElementById('opt-tryal-gravedigger').checked = Boolean(options.specialTryals.gravedigger);
+          document.getElementById('opt-tryal-inquisitor').checked = Boolean(options.specialTryals.inquisitor);
+          document.getElementById('opt-tryal-pickpocket').checked = Boolean(options.specialTryals.pickpocket);
+        }
+      }
+      updateGameOverButtons();
+    }
+
+    function updateGameOverButtons() {
+      const btnReturn = document.getElementById('btn-gameover-return-lobby');
+      if (!btnReturn) return;
+      if (isHost) {
+        btnReturn.disabled = false;
+        btnReturn.className = "flex-1 py-3.5 bg-gradient-to-r from-amber-600 to-rose-900 text-stone-950 font-cinzel font-black text-sm rounded-lg shadow-xl hover:brightness-110 transition cursor-pointer";
+        btnReturn.innerText = "🔄 พาทุกคนกลับห้องล็อบบี้เดิม (เล่นตาใหม่)";
+      } else {
+        btnReturn.disabled = true;
+        btnReturn.className = "flex-1 py-3.5 bg-stone-950 border border-stone-800 text-stone-400 font-cinzel font-bold text-xs rounded-lg cursor-not-allowed";
+        btnReturn.innerText = "⏳ รอหัวหน้าห้องพากลับล็อบบี้เดิม...";
+      }
+    }
+
+    socket.on('connect', () => {
+      setReconnectingBadge(false);
+      const saved = loadSavedSession();
+      if (saved) {
+        attemptAutoRejoin(true);
+      } else if (!myId) {
+        myId = socket.id;
+      }
+    });
+
+    socket.on('disconnect', () => {
+      if (currentRoomCode || loadSavedSession()) {
+        setReconnectingBadge(true);
+      }
+    });
+
+    socket.io.on('reconnect_attempt', () => {
+      if (currentRoomCode || loadSavedSession()) {
+        setReconnectingBadge(true);
+      }
+    });
+
+    socket.on('session_expired', ({ reason } = {}) => {
+      const wasActiveInRoom = Boolean(currentRoomCode);
+      resetToLoginScreen();
+      if (wasActiveInRoom && reason) {
+        alert(reason);
+      }
+    });
+
+    socket.on('kicked_from_room', ({ reason } = {}) => {
+      resetToLoginScreen();
+      alert(reason || 'ท่านถูกเชิญออกจากห้อง');
+    });
+
+    socket.on('left_room_confirmed', () => {
+      resetToLoginScreen();
+    });
+
+    socket.on('host_promoted', ({ code, options } = {}) => {
+      if (code && code === currentRoomCode) {
+        isHost = true;
+        updateHostOptionsPermissions(options);
+        if (localRoomState) {
+          localRoomState.hostId = myId;
+          renderHostOfflineBar(localRoomState);
+        }
+      }
+    });
+
+    socket.on('host_changed', ({ hostId } = {}) => {
+      if (!hostId) return;
+      isHost = (hostId === myId);
+      updateHostOptionsPermissions();
+      if (localRoomState) {
+        localRoomState.hostId = hostId;
+        renderHostOfflineBar(localRoomState);
+      }
+    });
 
     function createRoom() {
       const name = document.getElementById('player-name-inp').value.trim();
       if (!name) return alert('กรุณาระบุชื่อ');
+      savePlayerNamePref(name);
       socket.emit('create_room', { playerName: name });
     }
 
@@ -1368,7 +1705,65 @@
       const name = document.getElementById('player-name-inp').value.trim();
       const code = document.getElementById('room-code-inp').value.trim();
       if (!name || !code) return alert('กรุณาระบุชื่อและรหัสห้อง');
+      savePlayerNamePref(name);
       socket.emit('join_room', { roomCode: code, playerName: name });
+    }
+
+    function copyRoomCode() {
+      if (!currentRoomCode) return;
+      const btn = document.getElementById('btn-copy-room-code');
+      const showCopied = () => {
+        if (!btn) return;
+        const prev = btn.innerText;
+        btn.innerText = '✓ คัดลอกแล้ว';
+        setTimeout(() => { btn.innerText = prev; }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(currentRoomCode).then(showCopied).catch(() => {});
+      } else {
+        const temp = document.createElement('input');
+        temp.value = currentRoomCode;
+        document.body.appendChild(temp);
+        temp.select();
+        try { document.execCommand('copy'); showCopied(); } catch (e) {}
+        temp.remove();
+      }
+    }
+
+    function leaveCurrentRoom(requireConfirmInGame) {
+      if (!currentRoomCode) {
+        resetToLoginScreen();
+        return;
+      }
+      const inActiveGame = currentClientPhase !== 'LOBBY' && currentClientPhase !== 'GAMEOVER';
+      if (requireConfirmInGame && inActiveGame) {
+        if (!confirm('ท่านต้องการออกจากห้องพิจารณาคดีใช่หรือไม่?\n(หากออกกลางคัน ตัวละครของท่านจะถูกตัดสิทธิ์จากตานี้ทันที)')) {
+          return;
+        }
+      }
+      const codeToLeave = currentRoomCode;
+      clearSavedSession();
+      socket.emit('leave_room', { roomCode: codeToLeave });
+      resetToLoginScreen();
+    }
+
+    function requestReturnToLobby() {
+      if (!currentRoomCode || !isHost) return;
+      socket.emit('return_to_lobby', { roomCode: currentRoomCode });
+    }
+
+    function hostKickPlayer(targetPlayerId, targetName, inGame) {
+      if (!isHost || !currentRoomCode || !targetPlayerId) return;
+      const msg = inGame
+        ? `ยืนยันตัดสิทธิ์ [${targetName}] (ซึ่งกำลังออฟไลน์) ออกจากเกมตานี้ใช่หรือไม่?`
+        : `ยืนยันนำ [${targetName}] ออกจากห้องล็อบบี้ใช่หรือไม่?`;
+      if (!confirm(msg)) return;
+      socket.emit('host_kick_player', { roomCode: currentRoomCode, targetPlayerId });
+    }
+
+    function hostSkipOfflineTurn(targetPlayerId, targetName) {
+      if (!isHost || !currentRoomCode || !targetPlayerId) return;
+      socket.emit('host_skip_offline_turn', { roomCode: currentRoomCode, targetPlayerId });
     }
 
     function getLobbyOptionsFromDOM() {
@@ -1408,71 +1803,98 @@
       });
     }
 
-    socket.on('joined_room', ({ code, isHost: hostFlag, options }) => {
-      if (socket.id) myId = socket.id;
+    socket.on('joined_room', ({ code, playerId, sessionToken, isHost: hostFlag, options, isRejoin }) => {
+      setReconnectingBadge(false);
+      if (playerId) myId = playerId;
+      else if (socket.id && !myId) myId = socket.id;
+      if (sessionToken) mySessionToken = sessionToken;
       currentRoomCode = code;
-      isHost = hostFlag;
+      isHost = Boolean(hostFlag);
+
+      const playerNameVal = document.getElementById('player-name-inp')
+        ? document.getElementById('player-name-inp').value.trim()
+        : '';
+      if (myId && mySessionToken) {
+        saveSession(code, myId, mySessionToken, playerNameVal);
+      }
+      requestScreenWakeLock();
+
+      const leaveBtn = document.getElementById('hud-leave-room-btn');
+      if (leaveBtn) leaveBtn.classList.remove('hidden');
+
       document.getElementById('lobby-login-box').classList.add('hidden');
       document.getElementById('lobby-waiting-box').classList.remove('hidden');
       document.getElementById('display-room-code').innerText = code;
-      
-      const optionInputs = [
-        document.getElementById('opt-character-abilities'),
-        document.getElementById('opt-tryal-charlatan'),
-        document.getElementById('opt-tryal-gravedigger'),
-        document.getElementById('opt-tryal-inquisitor'),
-        document.getElementById('opt-tryal-pickpocket')
-      ];
 
-      if (!isHost) {
-        optionInputs.forEach(inp => inp.disabled = true);
-        document.getElementById('host-only-hint').innerText = "🔒 เฉพาะหัวหน้าห้องที่ปรับแต่งได้";
-      } else {
-        optionInputs.forEach(inp => inp.disabled = false);
-        document.getElementById('host-only-hint').innerText = "👑 คุณคือหัวหน้าห้อง (ปรับแต่งได้)";
-      }
-
-      if (options) {
-        document.getElementById('opt-character-abilities').checked = options.useCharacterAbilities;
-        if (options.specialTryals) {
-          document.getElementById('opt-tryal-charlatan').checked = options.specialTryals.charlatan;
-          document.getElementById('opt-tryal-gravedigger').checked = options.specialTryals.gravedigger;
-          document.getElementById('opt-tryal-inquisitor').checked = options.specialTryals.inquisitor;
-          document.getElementById('opt-tryal-pickpocket').checked = options.specialTryals.pickpocket;
-        }
+      updateHostOptionsPermissions(options);
+      if (!isRejoin) {
+        switchScreen('phase-lobby');
       }
     });
 
+    socket.on('returned_to_lobby', (room) => {
+      if (room && room.hostId && myId) {
+        isHost = (room.hostId === myId);
+      }
+      resetPlayStateForLobby();
+      document.getElementById('lobby-login-box').classList.add('hidden');
+      document.getElementById('lobby-waiting-box').classList.remove('hidden');
+      if (room && room.code) {
+        currentRoomCode = room.code;
+        document.getElementById('display-room-code').innerText = room.code;
+      }
+      updateHostOptionsPermissions(room ? room.options : null);
+      switchScreen('phase-lobby');
+    });
+
     socket.on('update_room', (room) => {
+      if (room.hostId && myId) {
+        isHost = (room.hostId === myId);
+        updateHostOptionsPermissions(room.options);
+      }
+      if (room.phase === 'LOBBY' && currentClientPhase !== 'LOBBY') {
+        switchScreen('phase-lobby');
+      }
+
       const count = room.players.length;
+      const offlineCount = room.players.filter(p => p.isDisconnected).length;
       document.getElementById('display-player-count').innerText = `${count} / 12 ผู้เล่น`;
       const list = document.getElementById('lobby-players-list');
       const showChar = room.options && room.options.useCharacterAbilities;
 
       list.innerHTML = room.players.map((p, idx) => {
         const c = PLAYER_COLORS[idx % PLAYER_COLORS.length].color;
+        const safePName = escapeJsStr(p.name || '');
         return `
-        <li class="p-2.5 rounded-lg bg-black/50 border border-white/10 text-xs font-cinzel flex justify-between items-center">
-          <span class="flex items-center gap-2">
-            <span class="w-3 h-3 rounded-full inline-block border border-white/40" style="background:${c}"></span>
-            ${escapeHtml(p.name)} 
-            ${showChar && p.char && p.char.th ? `<span class="text-amber-500/80">(สุ่มตัวละครเมื่อเริ่มเกม)</span>` : ''} 
+        <li class="p-2.5 rounded-lg bg-black/50 border ${p.isDisconnected ? 'border-amber-500/40 opacity-75' : 'border-white/10'} text-xs font-cinzel flex justify-between items-center gap-2">
+          <span class="flex flex-wrap items-center gap-1.5">
+            <span class="w-3 h-3 rounded-full inline-block border border-white/40 shrink-0" style="background:${c}"></span>
+            <span>${escapeHtml(p.name)}</span>
+            ${showChar && p.char && p.char.th ? `<span class="text-amber-500/80 text-[11px]">(สุ่มตัวละครเมื่อเริ่มเกม)</span>` : ''} 
             ${p.socketId === myId ? '<b class="text-amber-400">(ท่าน)</b>' : ''}
+            ${p.isDisconnected ? '<span class="px-1.5 py-0.5 rounded bg-amber-950 border border-amber-500/50 text-amber-300 text-[10px] animate-pulse">📴 พับจอ/ออฟไลน์</span>' : ''}
           </span>
-          ${p.isHost ? '<span class="text-amber-300 border border-amber-500/40 px-2.5 py-0.5 rounded text-[10px]">👑 Host</span>' : ''}
+          <span class="flex items-center gap-1.5 shrink-0">
+            ${p.isHost ? '<span class="text-amber-300 border border-amber-500/40 px-2.5 py-0.5 rounded text-[10px]">👑 Host</span>' : ''}
+            ${(isHost && p.socketId !== myId) ? `<button onclick="hostKickPlayer('${p.socketId}', '${safePName}', false)" class="px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 text-rose-200 text-[10px] cursor-pointer">✕ เตะ</button>` : ''}
+          </span>
         </li>
       `}).join('');
 
       const btn = document.getElementById('btn-start-court');
       if (isHost) {
-        if (count >= 3) {
-          btn.disabled = false;
-          btn.className = "w-full py-3.5 bg-gradient-to-r from-amber-700 to-rose-900 text-stone-950 font-cinzel font-black text-sm rounded-lg cursor-pointer shadow-xl";
-          btn.innerText = `⚖️ เปิดศาลพิจารณาคดี (${count} คน)`;
-        } else {
+        if (count < 3) {
           btn.disabled = true;
           btn.className = "w-full py-3.5 bg-stone-950 text-stone-600 font-cinzel font-bold text-sm rounded-lg border border-stone-800 cursor-not-allowed";
           btn.innerText = `รอสหายอีก ${3 - count} คน (ขั้นต่ำ 3 คน)`;
+        } else if (offlineCount > 0) {
+          btn.disabled = false;
+          btn.className = "w-full py-3.5 bg-amber-950/90 text-amber-200 font-cinzel font-bold text-xs rounded-lg border border-amber-500/50 cursor-pointer";
+          btn.innerText = `⚠️ มีผู้เล่นพับจอ/ออฟไลน์ (${offlineCount} คน) — รอเชื่อมต่อกลับหรือกดเตะก่อนเปิดศาล`;
+        } else {
+          btn.disabled = false;
+          btn.className = "w-full py-3.5 bg-gradient-to-r from-amber-700 to-rose-900 text-stone-950 font-cinzel font-black text-sm rounded-lg cursor-pointer shadow-xl";
+          btn.innerText = `⚖️ เปิดศาลพิจารณาคดี (${count} คน)`;
         }
       } else if (btn) {
         btn.disabled = true;
@@ -1484,6 +1906,9 @@
     });
 
     socket.on('deal_tryals', ({ tryals }) => {
+      hideAllGameModals();
+      const witchChat = document.getElementById('witch-chat-messages');
+      if (witchChat) witchChat.innerHTML = '';
       switchScreen('phase-reveal');
       const grid = document.getElementById('my-tryals-grid');
       grid.innerHTML = tryals.map(t => {
@@ -1592,6 +2017,7 @@
     });
 
     socket.on('dawn_step_2_witches_wake', ({ duration, voiceText, isWitch, witchFriends }) => {
+      switchScreen('phase-dawn');
       document.getElementById('dawn-voice-subtitles').innerText = `"${voiceText}"`;
       startDawnTimer(duration);
       const content = document.getElementById('dawn-step-content');
@@ -1609,6 +2035,7 @@
     });
 
     socket.on('dawn_step_3_black_cat', ({ duration, voiceText, isWitch, isDecider, deciderName, players }) => {
+      switchScreen('phase-dawn');
       document.getElementById('dawn-voice-subtitles').innerText = `"${voiceText}"`;
       startDawnTimer(duration);
       const content = document.getElementById('dawn-step-content');
@@ -1638,19 +2065,80 @@
 
     socket.on('dawn_completed', () => switchScreen('phase-court'));
 
+    function renderHostOfflineBar(room) {
+      const bar = document.getElementById('host-offline-bar');
+      if (!bar) return;
+      if (!room || !isHost || (room.phase !== 'COURT' && room.phase !== 'CONSPIRACY')) {
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+        return;
+      }
+
+      const offlineAlive = (room.players || []).filter(p => p && p.isAlive && p.isDisconnected && p.socketId !== myId);
+      if (offlineAlive.length === 0) {
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+        return;
+      }
+
+      const activeP = (room.players || [])[room.activePlayerIdx];
+      const itemsHtml = offlineAlive.map(p => {
+        const safePName = escapeJsStr(p.name || '');
+        const isCourtWaitingOnPlayer =
+          room.phase === 'COURT' && (
+            (activeP && activeP.socketId === p.socketId) ||
+            room.pendingVictimPickAttackerId === p.socketId ||
+            room.pendingCurseAttackerId === p.socketId ||
+            room.awaitingTitubaId === p.socketId
+          );
+
+        return `
+          <div class="flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/55 border border-amber-500/35">
+            <span class="text-amber-200 font-bold">📴 ${escapeHtml(p.name)}</span>
+            <span class="text-[10px] text-amber-400/90">(พับจอ/ออฟไลน์)</span>
+            ${isCourtWaitingOnPlayer ? `
+              <button onclick="hostSkipOfflineTurn('${p.socketId}', '${safePName}')" class="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-stone-950 font-bold text-[11px] cursor-pointer shadow">
+                ⏭️ ข้ามเทิร์น
+              </button>
+            ` : ''}
+            <button onclick="hostKickPlayer('${p.socketId}', '${safePName}', true)" class="px-2 py-0.5 rounded bg-rose-950 hover:bg-rose-900 border border-rose-500/50 text-rose-200 text-[10px] cursor-pointer">
+              💀 ตัดสิทธิ์
+            </button>
+          </div>
+        `;
+      }).join('');
+
+      bar.innerHTML = `
+        <div class="flex items-center gap-1.5 text-amber-300 font-bold">
+          <span>👑 จัดการผู้เล่นออฟไลน์:</span>
+          <span class="text-[11px] text-stone-300 font-normal">(ตัวละครยังรอดชีวิตรอเชื่อมต่อกลับ)</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">${itemsHtml}</div>
+      `;
+      bar.classList.remove('hidden');
+    }
+
     socket.on('court_sync', (room) => {
       localRoomState = room;
+      if (room.hostId && myId) {
+        isHost = (room.hostId === myId);
+      }
       if (room.phase === 'COURT') {
         switchScreen('phase-court');
         document.getElementById('conspiracy-cat-modal').classList.add('hidden');
         document.getElementById('conspiracy-pick-left-modal').classList.add('hidden');
       } else {
+        if (room.phase === 'CONSPIRACY') {
+          switchScreen('phase-court');
+        }
         document.getElementById('samuel-discard-modal').classList.add('hidden');
         document.getElementById('tituba-reorder-modal').classList.add('hidden');
         document.getElementById('curse-select-modal').classList.add('hidden');
         document.getElementById('confirm-action-modal').classList.add('hidden');
         resetCardSelection();
       }
+
+      renderHostOfflineBar(room);
 
       // ปิดหน้าต่างสกิลไต่สวนหรือหน้าต่างเลือกเปิดไพ่อัตโนมัติหากหมดเวลาหรือดำเนินการเสร็จแล้ว
       if (room.activeTryalEffectType !== 'CHARLATAN') {
@@ -1706,7 +2194,8 @@
       if (isSkippingStocks && activeP) {
         document.getElementById('court-active-player-name').innerText = `⛓️ ข้ามเทิร์น (${activeP.name})`;
       } else {
-        document.getElementById('court-active-player-name').innerText = isMyTurn ? `เทิร์นของท่าน!` : `${activeP ? activeP.name : '-'}`;
+        const offlineNote = (activeP && activeP.isDisconnected) ? ' (📴 ออฟไลน์)' : '';
+        document.getElementById('court-active-player-name').innerText = isMyTurn ? `เทิร์นของท่าน!` : `${activeP ? activeP.name + offlineNote : '-'}`;
       }
 
       // อัปเดตป้ายตัวละครของเรา & ปุ่มสกิลของ แซมมูเอล / ทิทูบา
@@ -1848,8 +2337,9 @@
                  class="player-pod-item absolute flex flex-col items-center transition-all pointer-events-auto ${!p.isAlive ? 'opacity-35 grayscale' : ''} cursor-pointer group">
               
               <div class="tts-player-tag mb-1" style="background-color: ${playerColor.color};">
-                <span>${escapeHtml(p.name || 'Unknown')}</span>
+                <span>${p.isHost ? '👑 ' : ''}${escapeHtml(p.name || 'Unknown')}</span>
                 ${isCurrent ? '<span class="text-[9px] bg-black/50 px-1.5 py-0.5 rounded animate-pulse">🟢 เทิร์น</span>' : ''}
+                ${(p.isDisconnected && p.isAlive) ? '<span class="text-[9px] bg-amber-950/95 border border-amber-400/70 text-amber-200 px-1.5 py-0.5 rounded animate-pulse">📴 ออฟไลน์</span>' : ''}
                 <span id="pod-accuse-badge-${p.socketId}" class="bg-black/65 px-1.5 py-0.5 rounded text-[10px] font-mono border border-white/20">
                   🩸 ${p.redPoints || 0}/${maxRed}
                 </span>
@@ -2997,25 +3487,23 @@
       }
     });
 
-    socket.on('game_over', ({ winner, reason, players, log }) => {
-      clearInterval(dawnCountdown);
-      clearInterval(confessionTimer);
-      clearInterval(conspiracyPickInterval);
-      clearInterval(titubaTimerInterval);
-      switchScreen('phase-gameover'); 
-      document.getElementById('conspiracy-cat-modal').classList.add('hidden');
-      document.getElementById('conspiracy-pick-left-modal').classList.add('hidden');
-      document.getElementById('conspiracy-inspect-modal').classList.add('hidden');
-      document.getElementById('charlatan-modal').classList.add('hidden');
-      document.getElementById('gravedigger-modal').classList.add('hidden');
-      document.getElementById('inquisitor-modal').classList.add('hidden');
-      document.getElementById('samuel-discard-modal').classList.add('hidden');
-      document.getElementById('tituba-reorder-modal').classList.add('hidden');
-      document.getElementById('pick-tryal-modal').classList.add('hidden');
-      document.getElementById('curse-select-modal').classList.add('hidden');
-      document.getElementById('confirm-action-modal').classList.add('hidden');
-      document.getElementById('character-info-modal').classList.add('hidden');
-      document.getElementById('peek-my-tryals-modal').classList.add('hidden');
+    socket.on('game_over', ({ winner, reason, players, log, hostId, roomCode }) => {
+      clearAllClientTimers();
+      hideAllGameModals();
+      if (roomCode) currentRoomCode = roomCode;
+      if (hostId && myId) {
+        isHost = (hostId === myId);
+      }
+      const offlineBar = document.getElementById('host-offline-bar');
+      if (offlineBar) {
+        offlineBar.classList.add('hidden');
+        offlineBar.innerHTML = '';
+      }
+      const phaseTxt = document.getElementById('hud-phase-txt');
+      if (phaseTxt) phaseTxt.innerText = 'GAMEOVER';
+
+      updateGameOverButtons();
+      switchScreen('phase-gameover');
       
       const winnerEl = document.getElementById('gameover-winner');
       winnerEl.innerText = `${winner} ได้รับชัยชนะ!`;
