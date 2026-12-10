@@ -1,12 +1,23 @@
 const express = require('express');
 const http = require('http');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
+const io = new Server(server, {
+  pingInterval: 25000,
+  pingTimeout: 60000
+});
 
 app.use(express.static('public'));
+
+const LOBBY_OFFLINE_REMOVE_MS = 3 * 60 * 1000;      // 3 นาทีในหน้า Lobby ก่อนตัดชื่อคนออฟไลน์ออกอัตโนมัติ
+const HOST_TRANSFER_LOBBY_MS = 60 * 1000;           // 60 วินาทีใน Lobby หาก Host ออฟไลน์จะโอนสิทธิ์ให้คนที่ยังออนไลน์
+const HOST_TRANSFER_GAMEOVER_MS = 30 * 1000;        // 30 วินาทีในหน้าจบเกม หาก Host ออฟไลน์จะโอนสิทธิ์ให้คนที่ยังออนไลน์
+const HOST_TRANSFER_INGAME_MS = 90 * 1000;          // 90 วินาทีระหว่างเกม หาก Host ออฟไลน์จะโอนสิทธิ์ให้คนที่ยังออนไลน์
+const ROOM_EMPTY_CLEANUP_LOBBY_MS = 5 * 60 * 1000;  // 5 นาทีหากทุกคนในห้อง Lobby พับจอพร้อมกัน (เช่น ออกไปส่งโค้ดใน LINE)
+const ROOM_EMPTY_CLEANUP_GAME_MS = 10 * 60 * 1000;  // 10 นาทีหากทุกคนในเกมออฟไลน์พร้อมกัน
 
 const ALL_CHARACTERS = [
   { id: "abigail", name: "Abigail Williams", th: "อาบิเกล วิลเลียมส์", desc: "เมื่อใส่ความผู้เล่นจนได้หงายการ์ดไต่สวนของผู้เล่นคนนั้น สามารถลบล้าง(ทิ้ง) ข้อกล่าวหาทั้งหมดที่อยู่หน้าตัวเองได้" },
@@ -31,8 +42,180 @@ const rooms = {};
 function generateRoomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
-  for (let i = 0; i < 4; i++) code += chars.charAt(Math.floor(Math.random() * chars.length));
+  do {
+    code = '';
+    for (let i = 0; i < 4; i++) code += chars.charAt(Math.floor(Math.random() * chars.length));
+  } while (rooms[code]);
   return code;
+}
+
+function generatePlayerId() {
+  return 'plr_' + crypto.randomBytes(6).toString('hex');
+}
+
+function generateSessionToken() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function getActorId(socket) {
+  return socket.playerId || socket.id;
+}
+
+function clearPlayerTimers(player) {
+  if (!player) return;
+  if (player.lobbyRemoveTimer) {
+    clearTimeout(player.lobbyRemoveTimer);
+    player.lobbyRemoveTimer = null;
+  }
+  if (player.hostTransferTimer) {
+    clearTimeout(player.hostTransferTimer);
+    player.hostTransferTimer = null;
+  }
+}
+
+function cancelRoomCleanupTimer(room) {
+  if (room && room.roomCleanupTimer) {
+    clearTimeout(room.roomCleanupTimer);
+    room.roomCleanupTimer = null;
+  }
+}
+
+function buildLobbyPayload(room) {
+  return {
+    code: room.code,
+    hostId: room.hostId,
+    phase: room.phase,
+    options: room.options,
+    players: (room.players || []).map(p => ({
+      socketId: p.socketId,
+      name: p.name,
+      isHost: p.socketId === room.hostId,
+      isDisconnected: Boolean(p.isDisconnected),
+      char: p.char || null
+    }))
+  };
+}
+
+function bindSocketToPlayer(socket, room, player) {
+  if (player.liveSocketId && player.liveSocketId !== socket.id) {
+    const prevSock = io.sockets.sockets.get(player.liveSocketId);
+    if (prevSock) {
+      prevSock._replaced = true;
+      prevSock.leave(room.code);
+      prevSock.leave(player.socketId);
+      prevSock.disconnect(true);
+    }
+  }
+  player.liveSocketId = socket.id;
+  socket.playerId = player.socketId;
+  socket.roomCode = room.code;
+  socket.join(room.code);
+  socket.join(player.socketId);
+}
+
+function scheduleRoomCleanupIfAllOffline(room) {
+  if (!room || !rooms[room.code]) return;
+  if (!room.players || room.players.length === 0) {
+    clearAllRoomTimers(room);
+    delete rooms[room.code];
+    return;
+  }
+  const anyOnline = room.players.some(pl => !pl.isDisconnected && !pl.hasLeftRoom);
+  if (anyOnline) {
+    cancelRoomCleanupTimer(room);
+    return;
+  }
+  if (room.roomCleanupTimer) return;
+  const delay = room.phase === 'LOBBY' ? ROOM_EMPTY_CLEANUP_LOBBY_MS : ROOM_EMPTY_CLEANUP_GAME_MS;
+  room.roomCleanupTimer = setTimeout(() => {
+    const currentRoom = rooms[room.code];
+    if (!currentRoom) return;
+    currentRoom.roomCleanupTimer = null;
+    if (currentRoom.players.every(pl => pl.isDisconnected || pl.hasLeftRoom)) {
+      currentRoom.players.forEach(pl => clearPlayerTimers(pl));
+      clearAllRoomTimers(currentRoom);
+      delete rooms[room.code];
+    }
+  }, delay);
+}
+
+function promoteOnlineHostIfNeeded(room, logReason = null) {
+  if (!room || !room.players || room.players.length === 0) return false;
+  const currentHost = room.players.find(p => p.socketId === room.hostId && !p.hasLeftRoom);
+  if (currentHost && !currentHost.isDisconnected) return false;
+
+  const nextHost =
+    room.players.find(p => !p.isDisconnected && !p.hasLeftRoom) ||
+    room.players.find(p => !p.hasLeftRoom) ||
+    room.players[0];
+
+  if (!nextHost || nextHost.socketId === room.hostId) return false;
+
+  room.hostId = nextHost.socketId;
+  room.players.forEach(p => {
+    p.isHost = (p.socketId === room.hostId);
+    if (p.hostTransferTimer) {
+      clearTimeout(p.hostTransferTimer);
+      p.hostTransferTimer = null;
+    }
+  });
+
+  io.to(nextHost.socketId).emit('host_promoted', {
+    code: room.code,
+    options: room.options
+  });
+  io.to(room.code).emit('host_changed', {
+    hostId: room.hostId,
+    hostName: nextHost.name
+  });
+
+  if (room.phase === 'LOBBY') {
+    io.to(room.code).emit('update_room', buildLobbyPayload(room));
+  } else if (room.phase !== 'GAMEOVER') {
+    if (logReason) {
+      broadcastLog(room.code, `👑 ส่งต่อตำแหน่งหัวหน้าห้องให้ **${nextHost.name}** (${logReason})`);
+    }
+    broadcastCourtUpdate(room);
+  }
+  return true;
+}
+
+function scheduleLobbyOfflineRemoval(room, player) {
+  if (!room || !player) return;
+  if (player.lobbyRemoveTimer) clearTimeout(player.lobbyRemoveTimer);
+  player.lobbyRemoveTimer = setTimeout(() => {
+    player.lobbyRemoveTimer = null;
+    const currentRoom = rooms[room.code];
+    if (!currentRoom || currentRoom.phase !== 'LOBBY' || !player.isDisconnected) return;
+    const idx = currentRoom.players.findIndex(p => p.socketId === player.socketId);
+    if (idx === -1) return;
+    clearPlayerTimers(player);
+    currentRoom.players.splice(idx, 1);
+    if (currentRoom.players.length === 0) {
+      clearAllRoomTimers(currentRoom);
+      delete rooms[currentRoom.code];
+      return;
+    }
+    promoteOnlineHostIfNeeded(currentRoom);
+    io.to(currentRoom.code).emit('update_room', buildLobbyPayload(currentRoom));
+    scheduleRoomCleanupIfAllOffline(currentRoom);
+  }, LOBBY_OFFLINE_REMOVE_MS);
+}
+
+function scheduleHostTransferIfOffline(room, player) {
+  if (!room || !player || room.hostId !== player.socketId) return;
+  if (player.hostTransferTimer) clearTimeout(player.hostTransferTimer);
+  const delay =
+    room.phase === 'LOBBY'
+      ? HOST_TRANSFER_LOBBY_MS
+      : (room.phase === 'GAMEOVER' ? HOST_TRANSFER_GAMEOVER_MS : HOST_TRANSFER_INGAME_MS);
+
+  player.hostTransferTimer = setTimeout(() => {
+    player.hostTransferTimer = null;
+    const currentRoom = rooms[room.code];
+    if (!currentRoom || currentRoom.hostId !== player.socketId || !player.isDisconnected) return;
+    promoteOnlineHostIfNeeded(currentRoom, 'หัวหน้าห้องเดิมออฟไลน์เกินเวลาที่กำหนด');
+  }, delay);
 }
 
 function createInitialCharState() {
@@ -296,6 +479,301 @@ function processDrawQueue(room) {
   ensureActivePlayerAlive(room);
 }
 
+function eliminateDisconnectedPlayer(room, p, reasonText) {
+  if (!room || !p) return;
+  const pid = p.socketId;
+  const pIdx = room.players.findIndex(pl => pl.socketId === pid);
+  if (pIdx === -1) return;
+
+  if (room.phase !== 'GAMEOVER' && room.phase !== 'LOBBY' && p.isAlive) {
+    if (room.pendingCurse && (room.pendingCurse.attackerId === pid || room.pendingCurse.targetId === pid)) {
+      room.pendingCurse = null;
+    }
+    if (room.awaitingTitubaReorder === pid) {
+      clearTimeout(room.titubaTimer);
+      room.titubaTimer = null;
+      room.awaitingTitubaReorder = null;
+    }
+
+    killPlayer(room, p, reasonText || "หลุดการเชื่อมต่อออกจากศาล");
+    if (checkVictory(room)) return;
+
+    if (room.activeTryalEffect && room.activeTryalEffect.actorId === pid) {
+      clearTimeout(room.tryalEffectTimer);
+      room.tryalEffectTimer = null;
+      room.activeTryalEffect = null;
+      broadcastCourtUpdate(room);
+      processNextTryalEffect(room);
+      return;
+    }
+
+    if (room.pendingVictimPick) {
+      if (room.pendingVictimPick.targetId === pid) {
+        room.pendingVictimPick = null;
+        if (room.postDrawTurnEnd) {
+          room.postDrawTurnEnd = false;
+          passNextTurn(room);
+          return;
+        }
+      } else if (room.pendingVictimPick.attackerId === pid) {
+        const vTarget = room.players.find(pl => pl.socketId === room.pendingVictimPick.targetId);
+        room.pendingVictimPick = null;
+        if (vTarget && vTarget.isAlive) {
+          const unrevIdx = vTarget.tryals.findIndex(t => t && !t.revealed);
+          if (unrevIdx !== -1) {
+            revealTryalCard(room, vTarget, unrevIdx, pid, 'ACCUSATION');
+            if (checkVictory(room)) return;
+            broadcastCourtUpdate(room);
+            processNextTryalEffect(room);
+            return;
+          }
+        }
+      }
+    }
+
+    if (room.phase === 'CONSPIRACY') {
+      if (room.conspiracyCatOwnerId === pid) {
+        clearTimeout(room.conspiracyTimer);
+        room.conspiracyTimer = null;
+        room.conspiracyCatOwnerId = null;
+        room.afterTryalQueueCallback = 'CONSPIRACY_PICK';
+        processNextTryalEffect(room);
+        return;
+      } else if (!room.conspiracyCatOwnerId) {
+        const alive = room.players.filter(pl => pl.isAlive);
+        if (alive.length <= 1 || alive.every(ap => room.conspiracySelections[ap.socketId] !== undefined)) {
+          clearTimeout(room.conspiracyTimer);
+          room.conspiracyTimer = null;
+          resolveConspiracyPicks(room);
+          return;
+        }
+      }
+    } else if (room.phase === 'CONFESSION') {
+      const alive = room.players.filter(pl => pl.isAlive);
+      if (alive.length > 0 && alive.every(pl => pl.isConfessed)) {
+        finishConfessionPhase(room);
+        return;
+      }
+    } else if (room.phase === 'COURT' && room.activePlayerIdx === pIdx) {
+      clearTimeout(room.stocksTimer);
+      room.stocksTimer = null;
+      if (!room.activeTryalEffect) {
+        passNextTurn(room);
+        return;
+      }
+    }
+  }
+
+  if (room.phase !== 'LOBBY' && room.phase !== 'GAMEOVER') {
+    broadcastCourtUpdate(room);
+  }
+}
+
+function syncRejoinedPlayerState(room, player, socket) {
+  if (!room || !player || !socket) return;
+
+  if (room.phase === 'LOBBY') {
+    io.to(room.code).emit('update_room', buildLobbyPayload(room));
+    return;
+  }
+
+  if (room.phase === 'REVEAL') {
+    socket.emit('deal_tryals', { tryals: player.tryals });
+    return;
+  }
+
+  if (room.phase === 'GAMEOVER') {
+    const payload = room.lastGameOverPayload || {
+      winner: 'จบการไต่สวน',
+      reason: 'การพิจารณาคดีสิ้นสุดลงแล้ว',
+      players: room.players.map(p => ({
+        name: p.name,
+        char: p.char ? p.char.th : 'ชาวเมือง',
+        isAlive: p.isAlive,
+        isWitch: p.isWitch,
+        finalTryals: (p.tryals || []).map(t => (t ? t.type : 'UNKNOWN'))
+      })),
+      log: room.gameLog || []
+    };
+    socket.emit('game_over', {
+      ...payload,
+      hostId: room.hostId,
+      roomCode: room.code
+    });
+    return;
+  }
+
+  // ส่งข้อมูลกระดานล่าสุดให้ทุกคน (เพื่ออัปเดตสถานะออนไลน์/ออฟไลน์ของผู้เล่นที่เพิ่งกลับเข้ามาด้วย)
+  broadcastCourtUpdate(room);
+  if (room.gameLog && room.gameLog.length > 0) {
+    socket.emit('court_log', room.gameLog[room.gameLog.length - 1]);
+  }
+
+  if (room.phase === 'DAWN') {
+    const rem = room.dawnState
+      ? Math.max(1, Math.ceil((room.dawnState.endsAt - Date.now()) / 1000))
+      : 5;
+    const step = room.dawnState ? room.dawnState.step : 1;
+    if (step === 1) {
+      socket.emit('dawn_step_1_sleep', { duration: rem, voiceText: "ทุกคนในหมู่บ้านหลับตา" });
+    } else if (step === 2) {
+      const witches = room.players.filter(p => p.isWitch).map(w => ({ name: w.name, rank: w.witchRank }));
+      socket.emit('dawn_step_2_witches_wake', {
+        duration: rem,
+        voiceText: "ทุกคนหลับตา แม่มดลืมตาเจอหน้ากัน",
+        isWitch: player.isWitch,
+        witchFriends: witches
+      });
+    } else {
+      const leadWitch = getActiveLeadWitch(room);
+      const aliveTargets = room.players.filter(pl => pl.isAlive);
+      socket.emit('dawn_step_3_black_cat', {
+        duration: rem,
+        voiceText: "แม่มด ทำการวางการ์ดแมวดำ",
+        isWitch: player.isWitch,
+        isDecider: Boolean(leadWitch && leadWitch.socketId === player.socketId),
+        deciderName: leadWitch ? leadWitch.name : '',
+        players: aliveTargets.map(pl => ({
+          socketId: pl.socketId,
+          name: pl.name,
+          isMaryImmune: getEffectiveCharId(room, pl) === 'mary'
+        }))
+      });
+    }
+    return;
+  }
+
+  if (room.phase === 'NIGHT') {
+    const alivePlayers = room.players.filter(p => p.isAlive).map(p => ({
+      socketId: p.socketId,
+      name: p.name,
+      hasAsylum: p.blueCards.some(b => b && b.id === 'asylum')
+    }));
+    const isConstable = (player.tryals || []).some(t => t && t.type === 'CONSTABLE');
+    socket.emit('night_sync', {
+      subPhase: room.nightSubPhase,
+      isWitch: player.isWitch,
+      isConstable,
+      isAlive: player.isAlive,
+      witchRank: player.witchRank,
+      alivePlayers,
+      previousGavelId: room.previousGavelTargetId
+    });
+    return;
+  }
+
+  if (room.phase === 'CONFESSION') {
+    const rem = Math.max(1, room.confessionRemaining || 5);
+    socket.emit('confession_phase_started', { duration: rem });
+    if (player.isConfessed) {
+      socket.emit('confession_confirmed');
+    }
+    return;
+  }
+
+  if (room.phase === 'CONSPIRACY') {
+    if (room.conspiracyCatOwnerId === player.socketId) {
+      socket.emit('prompt_conspiracy_cat_reveal', {
+        tryals: player.tryals.map((t, idx) => ({ index: idx, revealed: t.revealed }))
+      });
+    } else if (!room.conspiracyCatOwnerId && player.isAlive) {
+      const alive = room.players.filter(p => p.isAlive);
+      const myAliveIdx = alive.findIndex(p => p.socketId === player.socketId);
+      if (myAliveIdx !== -1) {
+        const leftP = alive[(myAliveIdx + 1) % alive.length];
+        if (leftP && room.conspiracySelections[player.socketId] === undefined && leftP.tryals.some(t => t && !t.revealed)) {
+          const rem = Math.max(2, Math.ceil(((room.conspiracyEndsAt || (Date.now() + 5000)) - Date.now()) / 1000));
+          socket.emit('prompt_conspiracy_pick_left', {
+            duration: rem,
+            leftPlayerName: leftP.name,
+            tryals: leftP.tryals.map((t, i) => ({
+              index: i,
+              revealed: t.revealed,
+              type: t.revealed ? t.type : 'UNKNOWN'
+            }))
+          });
+        }
+      }
+    }
+  }
+
+  // คืนค่า Modal พิเศษที่กำลังรอการตัดสินใจจากผู้เล่นคนนี้อยู่ (ใน COURT หรือระหว่าง Effect Queue)
+  if (room.pendingVictimPick && room.pendingVictimPick.prompted && room.pendingVictimPick.attackerId === player.socketId) {
+    const target = room.players.find(p => p.socketId === room.pendingVictimPick.targetId);
+    if (target && target.isAlive) {
+      socket.emit('prompt_pick_victim_tryal', {
+        targetSocketId: target.socketId,
+        targetName: target.name,
+        tryals: target.tryals.map((t, idx) => ({ index: idx, revealed: t.revealed }))
+      });
+    }
+  }
+
+  if (room.pendingCurse && room.pendingCurse.attackerId === player.socketId) {
+    const target = room.players.find(p => p.socketId === room.pendingCurse.targetId);
+    if (target && target.isAlive) {
+      socket.emit('prompt_curse_select', { targetName: target.name, blueCards: target.blueCards });
+    }
+  }
+
+  if (room.awaitingTitubaReorder === player.socketId && room.deck && room.deck.length > 0) {
+    const rem = Math.max(3, Math.ceil(((room.titubaEndsAt || (Date.now() + 10000)) - Date.now()) / 1000));
+    const deckTopToBottom = [...room.deck].reverse().map((c, idx) => ({
+      topOrderIdx: idx,
+      id: c.id,
+      name: c.name,
+      type: c.type,
+      val: c.val,
+      desc: c.desc
+    }));
+    socket.emit('prompt_tituba_reorder', { duration: rem, cards: deckTopToBottom });
+  }
+
+  if (room.activeTryalEffect && room.activeTryalEffect.actorId === player.socketId) {
+    const eff = room.activeTryalEffect;
+    if (eff.type === 'CHARLATAN') {
+      const eligible = room.players.filter(p => p.isAlive && p.tryals.some(t => t && !t.revealed));
+      socket.emit('prompt_charlatan_select', {
+        requiredCount: eff.requiredCount || Math.min(3, eligible.length),
+        players: eligible.map(p => ({ socketId: p.socketId, name: p.name }))
+      });
+    } else if (eff.type === 'GRAVEDIGGER') {
+      const eligible = room.players.filter(p => {
+        if (p.socketId === player.socketId) return false;
+        if (p.hasLeftRoom) return false;
+        const hasRevNonWitch = p.tryals.some(t => t && t.revealed && t.type !== 'WITCH');
+        if (!hasRevNonWitch) return false;
+        return p.isAlive || !p.isWitch;
+      });
+      socket.emit('prompt_gravedigger_select', {
+        players: eligible.map(p => ({
+          socketId: p.socketId,
+          name: p.name,
+          isAlive: p.isAlive,
+          tryals: p.tryals.map((t, idx) => ({
+            index: idx,
+            revealed: t.revealed,
+            type: t.revealed ? t.type : 'UNKNOWN'
+          }))
+        }))
+      });
+    } else if (eff.type === 'INQUISITOR') {
+      const eligible = room.players.filter(p => p.isAlive && p.socketId !== player.socketId && p.tryals.some(t => t && !t.revealed));
+      socket.emit('prompt_inquisitor_select', {
+        players: eligible.map(p => ({
+          socketId: p.socketId,
+          name: p.name,
+          tryals: p.tryals.map((t, idx) => ({
+            index: idx,
+            revealed: t.revealed,
+            type: t.revealed ? t.type : 'UNKNOWN'
+          }))
+        }))
+      });
+    }
+  }
+}
+
 function validateActiveCourtTurn(room, socket, { forbidAfterPlay = false, requirePlayed = false } = {}) {
   if (!room || room.phase !== 'COURT') return { err: null, silent: true };
   if (room.turnActionTaken === 'SKIPPED_BY_STOCKS') return { err: 'ผู้เล่นติดขื่อคา กำลังข้ามเทิร์น!' };
@@ -304,7 +782,8 @@ function validateActiveCourtTurn(room, socket, { forbidAfterPlay = false, requir
   if (room.pendingCurse) return { err: 'กรุณาเลือกเป้าหมายล้างคำสาป (Curse) ให้เสร็จก่อน!' };
   if (room.awaitingTitubaReorder) return { err: 'กรุณาจัดเรียงกองจั่ว (สกิล Tituba) ให้เสร็จสิ้นก่อน!' };
 
-  const pIdx = room.players.findIndex(p => p.socketId === socket.id);
+  const actorId = getActorId(socket);
+  const pIdx = room.players.findIndex(p => p.socketId === actorId);
   if (pIdx === -1 || room.activePlayerIdx !== pIdx) return { err: 'ยังไม่ถึงเทิร์นของท่าน!' };
   const current = room.players[pIdx];
   if (!current || !current.isAlive) return { err: 'ผู้เล่นที่เสียชีวิตไม่สามารถทำแอ็กชันได้!' };
@@ -319,44 +798,56 @@ io.on('connection', (socket) => {
 
   socket.on('create_room', ({ playerName }) => {
     const code = generateRoomCode();
-    socket.join(code);
+    const playerId = generatePlayerId();
+    const sessionToken = generateSessionToken();
+    const hostPlayer = {
+      socketId: playerId,
+      liveSocketId: socket.id,
+      sessionToken,
+      name: (playerName || '').trim() || "ผู้นำศาล",
+      isHost: true,
+      isDisconnected: false,
+      hasLeftRoom: false,
+      disconnectedAt: null,
+      lobbyRemoveTimer: null,
+      hostTransferTimer: null,
+      char: ALL_CHARACTERS[0],
+      charState: createInitialCharState(),
+      isAlive: true,
+      tryals: [],
+      hand: [],
+      redPoints: 0,
+      redCardsOnTable: [],
+      blueCards: [],
+      isWitch: false,
+      witchRank: null,
+      isConfessed: false
+    };
+
     rooms[code] = {
       code,
-      hostId: socket.id,
+      hostId: playerId,
       options: {
         useCharacterAbilities: true,
         specialTryals: { charlatan: false, gravedigger: false, inquisitor: false, pickpocket: false }
       },
-      players: [{
-        socketId: socket.id,
-        name: playerName || "ผู้นำศาล",
-        isHost: true,
-        isDisconnected: false,
-        char: ALL_CHARACTERS[0],
-        charState: createInitialCharState(),
-        isAlive: true,
-        tryals: [],
-        hand: [],
-        redPoints: 0,
-        redCardsOnTable: [],
-        blueCards: [],
-        isWitch: false,
-        witchRank: null,
-        isConfessed: false
-      }],
+      players: [hostPlayer],
       deck: [],
       discardPile: [],
       activePlayerIdx: 0,
       blackCatOwnerId: null,
       turnActionTaken: null,
       phase: 'LOBBY',
+      dawnState: null,
       nightSubPhase: null,
       nightTargetId: null,
       gavelTargetId: null,
       previousGavelTargetId: null,
       confessionCountdownTimer: null,
+      confessionRemaining: 0,
       nightActionTimer: null,
       conspiracyTimer: null,
+      conspiracyEndsAt: null,
       conspiracyCatOwnerId: null,
       conspiracySelections: {},
       tryalEffectQueue: [],
@@ -368,32 +859,81 @@ io.on('connection', (socket) => {
       pendingVictimPick: null,
       postDrawTurnEnd: false,
       titubaTimer: null,
+      titubaEndsAt: null,
       awaitingTitubaReorder: null,
       dawnTimer: null,
       stocksTimer: null,
       pendingCurse: null,
+      roomCleanupTimer: null,
+      lastGameOverPayload: null,
       gameLog: []
     };
 
-    socket.emit('joined_room', { code, isHost: true, options: rooms[code].options });
-    io.to(code).emit('update_room', rooms[code]);
+    bindSocketToPlayer(socket, rooms[code], hostPlayer);
+    socket.emit('joined_room', {
+      code,
+      playerId,
+      sessionToken,
+      isHost: true,
+      options: rooms[code].options
+    });
+    io.to(code).emit('update_room', buildLobbyPayload(rooms[code]));
   });
 
   socket.on('join_room', ({ roomCode, playerName }) => {
-    const code = (roomCode || '').toUpperCase();
+    const code = (roomCode || '').toUpperCase().trim();
+    const trimmedName = (playerName || '').trim();
     const room = rooms[code];
     if (!room) return socket.emit('error_msg', 'ไม่พบรหัสห้องนี้');
+
+    // รองรับกรณีผู้เล่นหลุดจากเบราว์เซอร์ที่ไม่เก็บ localStorage (เช่น แอป LINE / โหมดไม่ระบุตัวตน) แล้วพิมพ์ชื่อเดิม+รหัสห้องเดิมกลับเข้ามา
+    if (trimmedName) {
+      const offlineSameName = room.players.find(
+        p => p.isDisconnected && !p.hasLeftRoom && (p.name || '').trim().toLowerCase() === trimmedName.toLowerCase()
+      );
+      if (offlineSameName) {
+        cancelRoomCleanupTimer(room);
+        clearPlayerTimers(offlineSameName);
+        offlineSameName.isDisconnected = false;
+        offlineSameName.disconnectedAt = null;
+        bindSocketToPlayer(socket, room, offlineSameName);
+
+        socket.emit('joined_room', {
+          code,
+          playerId: offlineSameName.socketId,
+          sessionToken: offlineSameName.sessionToken,
+          isHost: room.hostId === offlineSameName.socketId,
+          options: room.options,
+          isRejoin: true
+        });
+        if (room.phase !== 'LOBBY' && room.phase !== 'GAMEOVER') {
+          broadcastLog(room.code, `📶 **${offlineSameName.name}** เชื่อมต่อกลับเข้าสู่ศาลแล้ว!`);
+        }
+        syncRejoinedPlayerState(room, offlineSameName, socket);
+        return;
+      }
+    }
+
     if (room.phase !== 'LOBBY') return socket.emit('error_msg', 'ห้องนี้เริ่มการไต่สวนไปแล้ว ไม่สามารถเข้าร่วมกลางคันได้');
     if (room.players.length >= 12) return socket.emit('error_msg', 'ห้องศาลเต็มแล้ว');
-    if (room.players.some(p => p.socketId === socket.id)) return;
+    const actorId = getActorId(socket);
+    if (room.players.some(p => p.socketId === actorId)) return;
 
-    socket.join(code);
+    cancelRoomCleanupTimer(room);
+    const playerId = generatePlayerId();
+    const sessionToken = generateSessionToken();
     const assignedChar = ALL_CHARACTERS[room.players.length % ALL_CHARACTERS.length];
-    room.players.push({
-      socketId: socket.id,
-      name: playerName || `ชาวเมือง ${room.players.length + 1}`,
+    const newPlayer = {
+      socketId: playerId,
+      liveSocketId: socket.id,
+      sessionToken,
+      name: trimmedName || `ชาวเมือง ${room.players.length + 1}`,
       isHost: false,
       isDisconnected: false,
+      hasLeftRoom: false,
+      disconnectedAt: null,
+      lobbyRemoveTimer: null,
+      hostTransferTimer: null,
       char: assignedChar,
       charState: createInitialCharState(),
       isAlive: true,
@@ -405,15 +945,278 @@ io.on('connection', (socket) => {
       isWitch: false,
       witchRank: null,
       isConfessed: false
+    };
+
+    room.players.push(newPlayer);
+    bindSocketToPlayer(socket, room, newPlayer);
+
+    socket.emit('joined_room', {
+      code,
+      playerId,
+      sessionToken,
+      isHost: false,
+      options: room.options
+    });
+    io.to(code).emit('update_room', buildLobbyPayload(room));
+  });
+
+  // รีคอนเนคอัตโนมัติเมื่อเปิดหน้าจอมือถือกลับมา / สลับแอปกลับมา / รีเฟรชหน้าเว็บ
+  socket.on('rejoin_room', ({ roomCode, playerId, sessionToken }) => {
+    const code = (roomCode || '').toUpperCase().trim();
+    const room = rooms[code];
+    if (!room) {
+      return socket.emit('session_expired', { reason: 'ห้องนี้ถูกปิดไปแล้ว' });
+    }
+    const player = room.players.find(
+      p => p.socketId === playerId && p.sessionToken === sessionToken && !p.hasLeftRoom
+    );
+    if (!player) {
+      return socket.emit('session_expired', { reason: 'ไม่พบที่นั่งเดิมของท่านในห้องนี้' });
+    }
+
+    cancelRoomCleanupTimer(room);
+    clearPlayerTimers(player);
+    const wasDisconnected = Boolean(player.isDisconnected);
+    player.isDisconnected = false;
+    player.disconnectedAt = null;
+    bindSocketToPlayer(socket, room, player);
+
+    socket.emit('joined_room', {
+      code: room.code,
+      playerId: player.socketId,
+      sessionToken: player.sessionToken,
+      isHost: room.hostId === player.socketId,
+      options: room.options,
+      isRejoin: true
     });
 
-    socket.emit('joined_room', { code, isHost: false, options: room.options });
-    io.to(code).emit('update_room', room);
+    if (wasDisconnected && room.phase !== 'LOBBY' && room.phase !== 'GAMEOVER') {
+      broadcastLog(room.code, `📶 **${player.name}** เชื่อมต่อกลับเข้าสู่ศาลแล้ว!`);
+    }
+
+    syncRejoinedPlayerState(room, player, socket);
+  });
+
+  // ผู้เล่นตั้งใจกดปุ่ม "ออกจากห้อง" ด้วยตนเอง
+  socket.on('leave_room', ({ roomCode }) => {
+    const code = ((roomCode || socket.roomCode || '') + '').toUpperCase().trim();
+    const room = rooms[code];
+    const actorId = getActorId(socket);
+
+    socket.playerId = null;
+    socket.roomCode = null;
+    if (code) socket.leave(code);
+    if (actorId) socket.leave(actorId);
+    socket.emit('left_room_confirmed');
+
+    if (!room) return;
+    const pIdx = room.players.findIndex(p => p.socketId === actorId);
+    if (pIdx === -1) return;
+
+    const p = room.players[pIdx];
+    clearPlayerTimers(p);
+    p.liveSocketId = null;
+
+    if (room.phase === 'LOBBY' || room.phase === 'GAMEOVER') {
+      const wasHost = (room.hostId === p.socketId);
+      room.players.splice(pIdx, 1);
+      if (room.players.length === 0) {
+        clearAllRoomTimers(room);
+        delete rooms[code];
+        return;
+      }
+      if (wasHost) {
+        promoteOnlineHostIfNeeded(room);
+      }
+      if (room.phase === 'LOBBY') {
+        io.to(code).emit('update_room', buildLobbyPayload(room));
+      }
+      scheduleRoomCleanupIfAllOffline(room);
+      return;
+    }
+
+    // หากกดออกจากห้องกลางเกม ให้ตัดสิทธิ์ตัวละครนั้นทันทีและโอน Host หากจำเป็น
+    p.isDisconnected = true;
+    p.hasLeftRoom = true;
+    if (room.hostId === p.socketId) {
+      promoteOnlineHostIfNeeded(room, 'หัวหน้าห้องเดิมกดออกจากห้อง');
+    }
+    eliminateDisconnectedPlayer(room, p, "กดออกจากห้องพิจารณาคดี");
+    scheduleRoomCleanupIfAllOffline(room);
+  });
+
+  // แบบ A: หลังจบเกม หัวหน้าห้องกดปุ่มเดียวพาสมาชิกทุกคนกลับสู่ห้อง Lobby เดิมเพื่อรอเริ่มตาใหม่
+  socket.on('return_to_lobby', ({ roomCode }) => {
+    const code = (roomCode || '').toUpperCase().trim();
+    const room = rooms[code];
+    const actorId = getActorId(socket);
+    if (!room || room.phase !== 'GAMEOVER') return;
+    if (room.hostId !== actorId) return socket.emit('error_msg', 'เฉพาะหัวหน้าห้องเท่านั้นที่สามารถพากลับสู่ล็อบบี้ได้');
+
+    clearAllRoomTimers(room);
+
+    // ตัดเฉพาะคนที่กดออกจากห้องไปแล้ว ส่วนคนที่แค่จอดับชั่วคราวตอนดูผลจบเกมยังเก็บที่นั่งไว้ให้ (และตั้งเวลาตัดอัตโนมัติใน Lobby)
+    room.players = room.players.filter(p => !p.hasLeftRoom);
+    if (room.players.length === 0) {
+      delete rooms[code];
+      return;
+    }
+    if (!room.players.some(p => p.socketId === room.hostId)) {
+      promoteOnlineHostIfNeeded(room);
+    }
+
+    room.phase = 'LOBBY';
+    room.lastGameOverPayload = null;
+    room.dawnState = null;
+    room.deck = [];
+    room.discardPile = [];
+    room.gameLog = [];
+    room.activePlayerIdx = 0;
+    room.blackCatOwnerId = null;
+    room.turnActionTaken = null;
+    room.nightSubPhase = null;
+    room.nightTargetId = null;
+    room.gavelTargetId = null;
+    room.previousGavelTargetId = null;
+    room.confessionRemaining = 0;
+    room.conspiracyEndsAt = null;
+    room.conspiracyCatOwnerId = null;
+    room.conspiracySelections = {};
+    room.tryalEffectQueue = [];
+    room.activeTryalEffect = null;
+    room.afterTryalQueueCallback = null;
+    room.drawQueue = [];
+    room.gilesDrawTracker = null;
+    room.pendingVictimPick = null;
+    room.postDrawTurnEnd = false;
+    room.titubaEndsAt = null;
+    room.awaitingTitubaReorder = null;
+    room.pendingCurse = null;
+
+    room.players.forEach((p, idx) => {
+      p.isHost = (p.socketId === room.hostId);
+      p.char = ALL_CHARACTERS[idx % ALL_CHARACTERS.length];
+      p.charState = createInitialCharState();
+      p.isAlive = true;
+      p.tryals = [];
+      p.hand = [];
+      p.redPoints = 0;
+      p.redCardsOnTable = [];
+      p.blueCards = [];
+      p.isWitch = false;
+      p.witchRank = null;
+      p.isConfessed = false;
+      if (p.isDisconnected) {
+        scheduleLobbyOfflineRemoval(room, p);
+      }
+    });
+
+    const lobbyPayload = buildLobbyPayload(room);
+    io.to(code).emit('returned_to_lobby', lobbyPayload);
+    io.to(code).emit('update_room', lobbyPayload);
+  });
+
+  // หัวหน้าห้องจัดการเตะผู้เล่นใน Lobby หรือตัดสิทธิ์ผู้เล่นที่ออฟไลน์หายไประหว่างเกม
+  socket.on('host_kick_player', ({ roomCode, targetPlayerId }) => {
+    const code = (roomCode || '').toUpperCase().trim();
+    const room = rooms[code];
+    const actorId = getActorId(socket);
+    if (!room || room.hostId !== actorId) return;
+    if (!targetPlayerId || targetPlayerId === actorId) return;
+
+    const pIdx = room.players.findIndex(p => p.socketId === targetPlayerId);
+    if (pIdx === -1) return;
+    const target = room.players[pIdx];
+
+    if (room.phase === 'LOBBY') {
+      clearPlayerTimers(target);
+      io.to(target.socketId).emit('kicked_from_room', { reason: 'หัวหน้าห้องได้นำชื่อท่านออกจากห้องล็อบบี้' });
+      if (target.liveSocketId) {
+        const tSock = io.sockets.sockets.get(target.liveSocketId);
+        if (tSock) {
+          tSock.playerId = null;
+          tSock.roomCode = null;
+          tSock.leave(code);
+          tSock.leave(target.socketId);
+        }
+      }
+      room.players.splice(pIdx, 1);
+      io.to(code).emit('update_room', buildLobbyPayload(room));
+      return;
+    }
+
+    if (room.phase !== 'GAMEOVER') {
+      if (!target.isDisconnected) {
+        return socket.emit('error_msg', 'สามารถตัดสิทธิ์กลางเกมได้เฉพาะผู้เล่นที่ออฟไลน์อยู่เท่านั้น!');
+      }
+      clearPlayerTimers(target);
+      target.hasLeftRoom = true;
+      broadcastLog(room.code, `⚖️ หัวหน้าห้องตัดสินใจตัดสิทธิ์ **${target.name}** (เนื่องจากหลุดการเชื่อมต่อ)`);
+      eliminateDisconnectedPlayer(room, target, "ถูกตัดสิทธิ์เนื่องจากหลุดการเชื่อมต่อ");
+    }
+  });
+
+  // หัวหน้าห้องกดข้ามเทิร์น / สุ่มดำเนินการแทนผู้เล่นที่ออฟไลน์ชั่วคราว (โดยไม่ฆ่าตัวละครนั้น)
+  socket.on('host_skip_offline_turn', ({ roomCode, targetPlayerId }) => {
+    const code = (roomCode || '').toUpperCase().trim();
+    const room = rooms[code];
+    const actorId = getActorId(socket);
+    if (!room || room.hostId !== actorId || room.phase !== 'COURT') return;
+
+    const targetIdx = room.players.findIndex(p => p.socketId === targetPlayerId);
+    if (targetIdx === -1) return;
+    const target = room.players[targetIdx];
+    if (!target || !target.isAlive || !target.isDisconnected) {
+      return socket.emit('error_msg', 'ผู้เล่นคนนี้กลับมาออนไลน์แล้ว หรือไม่ได้มีชีวิตอยู่');
+    }
+
+    // กรณีค้างรอเลือกเปิดไพ่ไต่สวนของเหยื่อ
+    if (room.pendingVictimPick && room.pendingVictimPick.prompted && room.pendingVictimPick.attackerId === target.socketId) {
+      const vTarget = room.players.find(pl => pl.socketId === room.pendingVictimPick.targetId);
+      room.pendingVictimPick = null;
+      if (vTarget && vTarget.isAlive) {
+        const unrevIndices = vTarget.tryals.map((t, i) => (t && !t.revealed ? i : -1)).filter(i => i !== -1);
+        if (unrevIndices.length > 0) {
+          const randIdx = unrevIndices[Math.floor(Math.random() * unrevIndices.length)];
+          broadcastLog(room.code, `⏭️ หัวหน้าห้องสั่งสุ่มเปิดการ์ดไต่สวนแทน **${target.name}** (ออฟไลน์)`);
+          revealTryalCard(room, vTarget, randIdx, target.socketId, 'ACCUSATION');
+          if (checkVictory(room)) return;
+          broadcastCourtUpdate(room);
+          processNextTryalEffect(room);
+          return;
+        }
+      }
+    }
+
+    // กรณีค้างรอเลือกล้างการ์ดสีฟ้า (Curse)
+    if (room.pendingCurse && room.pendingCurse.attackerId === target.socketId) {
+      room.pendingCurse = null;
+    }
+
+    // กรณีค้างรอเรียงสำรับ Tituba
+    if (room.awaitingTitubaReorder === target.socketId) {
+      clearTimeout(room.titubaTimer);
+      room.titubaTimer = null;
+      room.awaitingTitubaReorder = null;
+    }
+
+    if (room.activePlayerIdx === targetIdx && !room.activeTryalEffect) {
+      while (target.hand && target.hand.length > 12) {
+        const dropped = target.hand.pop();
+        addToDiscard(room, [dropped]);
+      }
+      broadcastLog(room.code, `⏭️ หัวหน้าห้องสั่งข้ามเทิร์นของ **${target.name}** (ออฟไลน์ชั่วคราว)`);
+      passNextTurn(room);
+      return;
+    }
+
+    broadcastCourtUpdate(room);
   });
 
   socket.on('update_lobby_options', ({ roomCode, options }) => {
     const room = rooms[roomCode];
-    if (!room || room.phase !== 'LOBBY' || room.hostId !== socket.id) return;
+    const actorId = getActorId(socket);
+    if (!room || room.phase !== 'LOBBY' || room.hostId !== actorId) return;
     room.options = {
       ...room.options,
       ...options,
@@ -423,14 +1226,22 @@ io.on('connection', (socket) => {
       }
     };
     io.to(roomCode).emit('options_updated', room.options);
-    io.to(roomCode).emit('update_room', room);
+    io.to(roomCode).emit('update_room', buildLobbyPayload(room));
   });
 
   socket.on('start_game', ({ roomCode, options }) => {
     const room = rooms[roomCode];
-    if (!room || room.hostId !== socket.id) return;
+    const actorId = getActorId(socket);
+    if (!room || room.hostId !== actorId) return;
     if (room.phase !== 'LOBBY') return;
     if (room.players.length < 3) return socket.emit('error_msg', 'ต้องมีผู้เล่นอย่างน้อย 3 คนจึงจะเปิดศาลได้!');
+    const offlinePlayers = room.players.filter(p => p.isDisconnected);
+    if (offlinePlayers.length > 0) {
+      return socket.emit(
+        'error_msg',
+        `มีผู้เล่นออฟไลน์อยู่ (${offlinePlayers.map(p => p.name).join(', ')}) กรุณารอให้เชื่อมต่อกลับมา หรือกดปุ่มเตะออกก่อนเปิดศาล!`
+      );
+    }
 
     if (options) {
       room.options = {
@@ -444,7 +1255,10 @@ io.on('connection', (socket) => {
     }
 
     clearAllRoomTimers(room);
+    room.players.forEach(p => clearPlayerTimers(p));
     room.phase = 'REVEAL';
+    room.lastGameOverPayload = null;
+    room.dawnState = null;
 
     // สุ่มตัวละครไม่ซ้ำกันให้ผู้เล่นทุกคนเมื่อเริ่มเกม
     const shuffledChars = shuffleArray([...ALL_CHARACTERS]);
@@ -477,6 +1291,7 @@ io.on('connection', (socket) => {
       p.charState = createInitialCharState();
       p.isAlive = true;
       p.isDisconnected = false;
+      p.hasLeftRoom = false;
       p.redPoints = 0;
       p.redCardsOnTable = [];
       p.blueCards = [];
@@ -513,8 +1328,9 @@ io.on('connection', (socket) => {
   socket.on('witch_place_black_cat', ({ roomCode, targetSocketId }) => {
     const room = rooms[roomCode];
     if (!room || room.phase !== 'DAWN') return;
+    const actorId = getActorId(socket);
     const activeLead = getActiveLeadWitch(room);
-    if (!activeLead || socket.id !== activeLead.socketId) return;
+    if (!activeLead || actorId !== activeLead.socketId) return;
 
     const target = room.players.find(p => p.socketId === targetSocketId && p.isAlive);
     if (!target) return;
@@ -525,6 +1341,8 @@ io.on('connection', (socket) => {
     }
 
     clearTimeout(room.dawnTimer);
+    room.dawnTimer = null;
+    room.dawnState = null;
     room.blackCatOwnerId = targetSocketId;
     target.blueCards.push({ 
       id: 'black_cat', 
@@ -644,6 +1462,7 @@ io.on('connection', (socket) => {
     current.charState.titubaUsesLeft = 0;
     current.charState.titubaUsedThisTurn = true;
     room.awaitingTitubaReorder = current.socketId;
+    room.titubaEndsAt = Date.now() + 60000;
 
     // ส่งการ์ดเรียงจาก "ใบบนสุดของสำรับ" (ท้ายอาเรย์ room.deck) ไปยัง "ใบล่างสุดของสำรับ" (ต้นอาเรย์ room.deck)
     const deckTopToBottom = [...room.deck].reverse().map((c, idx) => ({
@@ -668,8 +1487,10 @@ io.on('connection', (socket) => {
       io.to(current.socketId).emit('tituba_reorder_timeout');
       // สำรองกรณีผู้เล่นหลุดหรือไม่ได้ส่งกลับภายใน 3 วินาทีหลังหมดเวลา เพื่อไม่ให้เกมค้าง
       room.titubaTimer = setTimeout(() => {
+        room.titubaTimer = null;
         if (room.awaitingTitubaReorder === current.socketId) {
           room.awaitingTitubaReorder = null;
+          room.titubaEndsAt = null;
           broadcastLog(room.code, `⏳ **${current.name}** (Tituba) หมดเวลาจัดเรียงกองจั่ว ใช้ลำดับสำรับเดิมต่อ`);
           broadcastCourtUpdate(room);
         }
@@ -679,12 +1500,15 @@ io.on('connection', (socket) => {
 
   socket.on('tituba_submit_reorder', ({ roomCode, chosenTopIndices }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'COURT') return;
-    if (room.awaitingTitubaReorder !== socket.id) return;
-    const pIdx = room.players.findIndex(p => p.socketId === socket.id);
+    if (room.awaitingTitubaReorder !== actorId) return;
+    const pIdx = room.players.findIndex(p => p.socketId === actorId);
     if (pIdx === -1 || room.activePlayerIdx !== pIdx) return;
 
     clearTimeout(room.titubaTimer);
+    room.titubaTimer = null;
+    room.titubaEndsAt = null;
     room.awaitingTitubaReorder = null;
 
     const currentTopToBottom = [...room.deck].reverse();
@@ -715,11 +1539,12 @@ io.on('connection', (socket) => {
 
   socket.on('action_discard_card', ({ roomCode, cardIdx }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room) return;
-    const p = room.players.find(pl => pl.socketId === socket.id);
+    const p = room.players.find(pl => pl.socketId === actorId);
     if (!p || !p.isAlive || p.hand.length <= 12) return socket.emit('error_msg', 'คุณไม่ได้มีการ์ดเกิน 12 ใบ');
     if (!Number.isInteger(cardIdx) || cardIdx < 0 || cardIdx >= p.hand.length) return;
-    if (room.pendingCurse && room.pendingCurse.attackerId === socket.id) {
+    if (room.pendingCurse && room.pendingCurse.attackerId === actorId) {
       room.pendingCurse = null;
     }
 
@@ -731,12 +1556,13 @@ io.on('connection', (socket) => {
 
   socket.on('action_play_card', ({ roomCode, cardIdx, targetSocketId, extraTargetId, playAsWitness }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     const check = validateActiveCourtTurn(room, socket);
     if (check.silent) return;
     if (check.err) return socket.emit('error_msg', check.err);
     const { current } = check;
 
-    if (socket.id === targetSocketId) return socket.emit('error_msg', 'ห้ามเล่นการ์ดใส่ตนเองตามกฎข้อที่ 1');
+    if (actorId === targetSocketId) return socket.emit('error_msg', 'ห้ามเล่นการ์ดใส่ตนเองตามกฎข้อที่ 1');
 
     const card = current.hand[cardIdx];
     const target = room.players.find(p => p.socketId === targetSocketId);
@@ -745,12 +1571,12 @@ io.on('connection', (socket) => {
     // ตรวจสอบเป้าหมายที่ 2 สำหรับการ์ดที่ต้องใช้ผู้เล่น 2 คน (Robbery และ Scapegoat) ก่อนหักการ์ดออกจากมือ
     let dest = null;
     if (card.id === 'robbery' || card.id === 'scapegoat') {
-      const otherAliveCount = room.players.filter(p => p.isAlive && p.socketId !== socket.id).length;
+      const otherAliveCount = room.players.filter(p => p.isAlive && p.socketId !== actorId).length;
       if (otherAliveCount < 2) {
         return socket.emit('error_msg', 'ต้องมีผู้เล่นอื่นที่ยังมีชีวิตอย่างน้อย 2 คนจึงจะใช้การ์ดใบนี้ได้!');
       }
       dest = room.players.find(p => p.socketId === extraTargetId);
-      if (!dest || !dest.isAlive || dest.socketId === socket.id || dest.socketId === target.socketId) {
+      if (!dest || !dest.isAlive || dest.socketId === actorId || dest.socketId === target.socketId) {
         return socket.emit('error_msg', 'ผู้เล่นเป้าหมายคนที่สองไม่ถูกต้องหรือเสียชีวิตแล้ว!');
       }
     }
@@ -775,7 +1601,7 @@ io.on('connection', (socket) => {
       current.hand.splice(cardIdx, 1);
       addToDiscard(room, [card]);
       room.turnActionTaken = 'PLAYED';
-      io.to(room.code).emit('animate_card_play', { sourceId: socket.id, targetId: target.socketId, card: card });
+      io.to(room.code).emit('animate_card_play', { sourceId: actorId, targetId: target.socketId, card: card });
       broadcastLog(room.code, `🛡️ **${target.name}** (Sarah Good) ปัดเป่าผลของ **${card.name}** ทิ้งลงกองทิ้งทันที!`);
       broadcastCourtUpdate(room);
       return;
@@ -792,7 +1618,7 @@ io.on('connection', (socket) => {
         room.turnActionTaken = 'PLAYED';
         broadcastLog(room.code, `📜 **${current.name}** ร่าย **Curse** ใส่ **${target.name}** แต่เป้าหมายไม่มีการ์ดสีฟ้าให้ทำลาย`);
         
-        io.to(room.code).emit('animate_card_play', { sourceId: socket.id, targetId: target.socketId, card: card });
+        io.to(room.code).emit('animate_card_play', { sourceId: actorId, targetId: target.socketId, card: card });
         if (!checkVictory(room)) broadcastCourtUpdate(room);
         return;
       } else if (target.blueCards.length === 1) {
@@ -805,11 +1631,11 @@ io.on('connection', (socket) => {
         room.turnActionTaken = 'PLAYED';
         broadcastLog(room.code, `📜 **${current.name}** ร่าย **Curse** ทำลายการ์ด **${removedBlue.name}** ของ **${target.name}** ทิ้งไป!`);
         
-        io.to(room.code).emit('animate_card_play', { sourceId: socket.id, targetId: target.socketId, card: card });
+        io.to(room.code).emit('animate_card_play', { sourceId: actorId, targetId: target.socketId, card: card });
         if (!checkVictory(room)) broadcastCourtUpdate(room);
         return;
       } else {
-        room.pendingCurse = { attackerId: socket.id, targetId: target.socketId, cardIdx: cardIdx };
+        room.pendingCurse = { attackerId: actorId, targetId: target.socketId, cardIdx: cardIdx };
         socket.emit('prompt_curse_select', { targetName: target.name, blueCards: target.blueCards });
         return;
       }
@@ -825,7 +1651,7 @@ io.on('connection', (socket) => {
       broadcastLog(room.code, `📜 **${current.name}** ร่ายการ์ด **${card.name}** ใส่ **${target.name}**`);
     }
     
-    io.to(room.code).emit('animate_card_play', { sourceId: socket.id, targetId: target.socketId, card: card });
+    io.to(room.code).emit('animate_card_play', { sourceId: actorId, targetId: target.socketId, card: card });
 
     if (card.type === 'RED' || isWillWitnessPlay) {
       let addedVal = isWillWitnessPlay ? 7 : card.val;
@@ -968,10 +1794,11 @@ io.on('connection', (socket) => {
 
   socket.on('action_resolve_curse', ({ roomCode, blueCardIdx }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'COURT' || !room.pendingCurse) return;
-    if (room.pendingCurse.attackerId !== socket.id) return;
+    if (room.pendingCurse.attackerId !== actorId) return;
 
-    const attacker = room.players.find(p => p.socketId === socket.id);
+    const attacker = room.players.find(p => p.socketId === actorId);
     const target = room.players.find(p => p.socketId === room.pendingCurse.targetId);
     if (!attacker || !attacker.isAlive || !target || !target.isAlive) {
       room.pendingCurse = null;
@@ -1005,21 +1832,23 @@ io.on('connection', (socket) => {
 
   socket.on('action_cancel_curse', ({ roomCode }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || !room.pendingCurse) return;
-    if (room.pendingCurse.attackerId !== socket.id) return;
+    if (room.pendingCurse.attackerId !== actorId) return;
     room.pendingCurse = null; 
   });
 
   socket.on('submit_chosen_victim_tryal', ({ roomCode, targetSocketId, tryalIndex }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || !room.pendingVictimPick || !room.pendingVictimPick.prompted) return;
-    if (room.pendingVictimPick.attackerId !== socket.id || room.pendingVictimPick.targetId !== targetSocketId) return;
+    if (room.pendingVictimPick.attackerId !== actorId || room.pendingVictimPick.targetId !== targetSocketId) return;
 
     const target = room.players.find(p => p.socketId === targetSocketId);
     if (!target || !target.isAlive || !target.tryals[tryalIndex] || target.tryals[tryalIndex].revealed) return;
 
     room.pendingVictimPick = null;
-    revealTryalCard(room, target, tryalIndex, socket.id, 'ACCUSATION');
+    revealTryalCard(room, target, tryalIndex, actorId, 'ACCUSATION');
     if (checkVictory(room)) return;
     broadcastCourtUpdate(room);
     processNextTryalEffect(room);
@@ -1027,48 +1856,56 @@ io.on('connection', (socket) => {
 
   socket.on('submit_charlatan_targets', ({ roomCode, targetSocketIds }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || !room.activeTryalEffect || room.activeTryalEffect.type !== 'CHARLATAN') return;
-    if (room.activeTryalEffect.actorId !== socket.id) return;
+    if (room.activeTryalEffect.actorId !== actorId) return;
 
-    const actor = room.players.find(p => p.socketId === socket.id);
+    const actor = room.players.find(p => p.socketId === actorId);
     if (!actor) return;
 
     clearTimeout(room.tryalEffectTimer);
+    room.tryalEffectTimer = null;
     resolveCharlatanEffect(room, actor, targetSocketIds);
   });
 
   socket.on('submit_gravedigger_target', ({ roomCode, targetSocketId, tryalIndex }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || !room.activeTryalEffect || room.activeTryalEffect.type !== 'GRAVEDIGGER') return;
-    if (room.activeTryalEffect.actorId !== socket.id) return;
+    if (room.activeTryalEffect.actorId !== actorId) return;
 
-    const actor = room.players.find(p => p.socketId === socket.id);
+    const actor = room.players.find(p => p.socketId === actorId);
     if (!actor) return;
 
     clearTimeout(room.tryalEffectTimer);
+    room.tryalEffectTimer = null;
     resolveGravediggerEffect(room, actor, targetSocketId, tryalIndex, room.activeTryalEffect.killAfter);
   });
 
   socket.on('submit_inquisitor_target', ({ roomCode, targetSocketId, tryalIndex }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || !room.activeTryalEffect || room.activeTryalEffect.type !== 'INQUISITOR') return;
-    if (room.activeTryalEffect.actorId !== socket.id) return;
+    if (room.activeTryalEffect.actorId !== actorId) return;
 
-    const actor = room.players.find(p => p.socketId === socket.id);
+    const actor = room.players.find(p => p.socketId === actorId);
     if (!actor) return;
 
     clearTimeout(room.tryalEffectTimer);
+    room.tryalEffectTimer = null;
     resolveInquisitorEffect(room, actor, targetSocketId, tryalIndex, room.activeTryalEffect.killAfter);
   });
 
   socket.on('conspiracy_cat_reveal_submit', ({ roomCode, tryalIndex }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'CONSPIRACY') return;
-    if (room.conspiracyCatOwnerId !== socket.id) return;
-    const catOwner = room.players.find(p => p.socketId === socket.id);
+    if (room.conspiracyCatOwnerId !== actorId) return;
+    const catOwner = room.players.find(p => p.socketId === actorId);
     if (!catOwner || !catOwner.tryals[tryalIndex] || catOwner.tryals[tryalIndex].revealed) return;
 
     clearTimeout(room.conspiracyTimer);
+    room.conspiracyTimer = null;
     room.conspiracyCatOwnerId = null;
     revealTryalCard(room, catOwner, tryalIndex, null, 'CONSPIRACY_CAT');
     broadcastCourtUpdate(room);
@@ -1081,10 +1918,11 @@ io.on('connection', (socket) => {
 
   socket.on('submit_conspiracy_pick', ({ roomCode, tryalIndex }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'CONSPIRACY' || room.conspiracyCatOwnerId) return;
 
     const alive = room.players.filter(p => p.isAlive);
-    const myAliveIdx = alive.findIndex(p => p.socketId === socket.id);
+    const myAliveIdx = alive.findIndex(p => p.socketId === actorId);
     if (myAliveIdx === -1) return;
 
     // ผู้เล่นทางซ้ายมือบนโต๊ะ 3D (ตามเข็มนาฬิกา: index + 1)
@@ -1093,12 +1931,13 @@ io.on('connection', (socket) => {
       return socket.emit('error_msg', 'การ์ดใบนี้ถูกเปิดแล้ว กรุณาเลือกใบที่ยังคว่ำอยู่!');
     }
 
-    room.conspiracySelections[socket.id] = tryalIndex;
+    room.conspiracySelections[actorId] = tryalIndex;
     socket.emit('conspiracy_pick_confirmed', { chosenIndex: tryalIndex, leftPlayerName: leftP.name });
 
     const allPicked = alive.every(ap => room.conspiracySelections[ap.socketId] !== undefined);
     if (allPicked) {
       clearTimeout(room.conspiracyTimer);
+      room.conspiracyTimer = null;
       resolveConspiracyPicks(room);
     }
   });
@@ -1113,13 +1952,15 @@ io.on('connection', (socket) => {
 
   socket.on('witch_execute_kill', ({ roomCode, targetSocketId }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'NIGHT' || room.nightSubPhase !== 'WITCH') return;
-    const sender = room.players.find(p => p.socketId === socket.id);
+    const sender = room.players.find(p => p.socketId === actorId);
     if (!sender || !sender.isWitch || !sender.isAlive) return;
     const target = room.players.find(p => p.socketId === targetSocketId && p.isAlive);
     if (!target) return socket.emit('error_msg', 'เป้าหมายไม่ถูกต้องหรือเสียชีวิตแล้ว!');
 
     clearTimeout(room.nightActionTimer);
+    room.nightActionTimer = null;
 
     room.nightTargetId = targetSocketId;
     broadcastLog(room.code, `🗡️ แม่มดได้ลงมติเลือกเหยื่อสังหารในความมืดเรียบร้อยแล้ว!`);
@@ -1129,16 +1970,18 @@ io.on('connection', (socket) => {
 
   socket.on('constable_place_gavel', ({ roomCode, targetSocketId }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'NIGHT' || room.nightSubPhase !== 'CONSTABLE') return;
-    const sender = room.players.find(p => p.socketId === socket.id);
+    const sender = room.players.find(p => p.socketId === actorId);
     if (!sender || !sender.isAlive || !sender.tryals.some(t => t && t.type === 'CONSTABLE')) return;
 
-    if (targetSocketId === socket.id) return socket.emit('error_msg', 'ไม่สามารถวางค้อนคุ้มกันตัวเองได้!');
+    if (targetSocketId === actorId) return socket.emit('error_msg', 'ไม่สามารถวางค้อนคุ้มกันตัวเองได้!');
     if (targetSocketId === room.previousGavelTargetId) return socket.emit('error_msg', 'ไม่สามารถวางค้อนคุ้มกันคนเดิมซ้ำสองคืนติดกันได้!');
     const target = room.players.find(p => p.socketId === targetSocketId && p.isAlive);
     if (!target) return socket.emit('error_msg', 'เป้าหมายไม่ถูกต้องหรือเสียชีวิตแล้ว!');
 
     clearTimeout(room.nightActionTimer);
+    room.nightActionTimer = null;
 
     room.gavelTargetId = targetSocketId;
     broadcastLog(room.code, `🔨 สายตรวจ (Constable) ได้เลือกวางค้อน Gavel เรียบร้อยแล้ว`);
@@ -1149,11 +1992,13 @@ io.on('connection', (socket) => {
 
   socket.on('constable_skip_gavel', ({ roomCode }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'NIGHT' || room.nightSubPhase !== 'CONSTABLE') return;
-    const sender = room.players.find(p => p.socketId === socket.id);
+    const sender = room.players.find(p => p.socketId === actorId);
     if (!sender || !sender.isAlive || !sender.tryals.some(t => t && t.type === 'CONSTABLE')) return;
 
     clearTimeout(room.nightActionTimer);
+    room.nightActionTimer = null;
     room.gavelTargetId = null;
     broadcastLog(room.code, `🔨 สายตรวจ (Constable) ไม่สามารถวางค้อนคุ้มกันผู้ใดได้ในคืนนี้`);
     socket.emit('constable_gavel_placed');
@@ -1163,8 +2008,9 @@ io.on('connection', (socket) => {
 
   socket.on('player_submit_confession', ({ roomCode, tryalIndex, usePhipsSkill }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'CONFESSION') return;
-    const p = room.players.find(pl => pl.socketId === socket.id);
+    const p = room.players.find(pl => pl.socketId === actorId);
     if (!p || !p.isAlive || p.isConfessed) return;
 
     // สกิล William Phips: สารภาพโดยไม่ต้องหงายการ์ดไต่สวน (1 ครั้งในเกม)
@@ -1199,8 +2045,9 @@ io.on('connection', (socket) => {
 
   socket.on('witch_chat_msg', ({ roomCode, text }) => {
     const room = rooms[roomCode];
+    const actorId = getActorId(socket);
     if (!room || room.phase !== 'NIGHT') return;
-    const sender = room.players.find(p => p.socketId === socket.id);
+    const sender = room.players.find(p => p.socketId === actorId);
     if (!sender || !sender.isWitch || !sender.isAlive) return;
     room.players.filter(p => p.isWitch && p.isAlive).forEach(w => {
       io.to(w.socketId).emit('witch_chat_received', { senderName: sender.name, rank: sender.witchRank, text });
@@ -1208,96 +2055,50 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    if (socket._replaced) return;
+
     for (const code of Object.keys(rooms)) {
       const room = rooms[code];
       if (!room) continue;
-      const pIdx = room.players.findIndex(p => p.socketId === socket.id);
+
+      const pIdx = room.players.findIndex(p =>
+        p.liveSocketId === socket.id || (!p.liveSocketId && p.socketId === getActorId(socket))
+      );
       if (pIdx === -1) continue;
 
       const p = room.players[pIdx];
+      // ป้องกันกรณี Socket เก่าของมือถือเพิ่งหมดเวลาหลังจากผู้เล่นเชื่อมต่อใหม่ด้วย Socket ใหม่ไปแล้ว
+      if (p.liveSocketId && p.liveSocketId !== socket.id) continue;
+
+      p.liveSocketId = null;
+      if (p.hasLeftRoom) continue;
+
+      const wasAlreadyDisconnected = Boolean(p.isDisconnected);
       p.isDisconnected = true;
+      p.disconnectedAt = Date.now();
 
       if (room.phase === 'LOBBY') {
-        const removed = room.players.splice(pIdx, 1)[0];
-        if (room.players.length === 0) {
-          clearAllRoomTimers(room);
-          delete rooms[code];
-          continue;
-        }
-        if (removed.isHost || room.hostId === socket.id) {
-          room.players[0].isHost = true;
-          room.hostId = room.players[0].socketId;
-          io.to(room.hostId).emit('joined_room', { code: room.code, isHost: true, options: room.options });
-        }
-        io.to(code).emit('update_room', room);
+        scheduleLobbyOfflineRemoval(room, p);
+        scheduleHostTransferIfOffline(room, p);
+        io.to(code).emit('update_room', buildLobbyPayload(room));
+        scheduleRoomCleanupIfAllOffline(room);
         continue;
       }
 
-      if (room.players.every(pl => pl.isDisconnected)) {
-        clearAllRoomTimers(room);
-        delete rooms[code];
+      if (room.phase === 'GAMEOVER') {
+        scheduleHostTransferIfOffline(room, p);
+        scheduleRoomCleanupIfAllOffline(room);
         continue;
       }
 
-      if (room.phase !== 'GAMEOVER' && p && p.isAlive) {
-        if (room.pendingCurse && (room.pendingCurse.attackerId === socket.id || room.pendingCurse.targetId === socket.id)) {
-          room.pendingCurse = null;
-        }
-        if (room.awaitingTitubaReorder === socket.id) {
-          clearTimeout(room.titubaTimer);
-          room.awaitingTitubaReorder = null;
-        }
-
-        killPlayer(room, p, "หลุดการเชื่อมต่อออกจากศาล");
-        if (checkVictory(room)) continue;
-
-        if (room.pendingVictimPick) {
-          if (room.pendingVictimPick.targetId === socket.id) {
-            room.pendingVictimPick = null;
-          } else if (room.pendingVictimPick.attackerId === socket.id) {
-            const vTarget = room.players.find(pl => pl.socketId === room.pendingVictimPick.targetId);
-            room.pendingVictimPick = null;
-            if (vTarget && vTarget.isAlive) {
-              const unrevIdx = vTarget.tryals.findIndex(t => t && !t.revealed);
-              if (unrevIdx !== -1) {
-                revealTryalCard(room, vTarget, unrevIdx, socket.id, 'ACCUSATION');
-                if (checkVictory(room)) continue;
-              }
-            }
-          }
-        }
-
-        if (room.phase === 'CONSPIRACY') {
-          if (room.conspiracyCatOwnerId === socket.id) {
-            clearTimeout(room.conspiracyTimer);
-            room.conspiracyCatOwnerId = null;
-            room.afterTryalQueueCallback = 'CONSPIRACY_PICK';
-            processNextTryalEffect(room);
-            continue;
-          } else if (!room.conspiracyCatOwnerId) {
-            const alive = room.players.filter(pl => pl.isAlive);
-            if (alive.length <= 1 || alive.every(ap => room.conspiracySelections[ap.socketId] !== undefined)) {
-              clearTimeout(room.conspiracyTimer);
-              resolveConspiracyPicks(room);
-              continue;
-            }
-          }
-        } else if (room.phase === 'CONFESSION') {
-          const alive = room.players.filter(pl => pl.isAlive);
-          if (alive.length > 0 && alive.every(pl => pl.isConfessed)) {
-            finishConfessionPhase(room);
-            continue;
-          }
-        } else if (room.phase === 'COURT' && room.activePlayerIdx === pIdx) {
-          clearTimeout(room.stocksTimer);
-          if (!room.activeTryalEffect) {
-            passNextTurn(room);
-            continue;
-          }
-        }
-
-        broadcastCourtUpdate(room);
+      // ระหว่างเกม: ไม่ฆ่าตัวละครอัตโนมัติเมื่อพับจอหรือจอดับ ให้ขึ้นสถานะออฟไลน์รอเชื่อมต่อใหม่
+      // (และให้หัวหน้าห้องมีปุ่มข้ามเทิร์น/ตัดสิทธิ์ได้หากผู้เล่นคนนั้นหายไปจริง ๆ)
+      if (!wasAlreadyDisconnected) {
+        broadcastLog(room.code, `📴 **${p.name}** สัญญาณขาดหายชั่วคราว (พับจอ/ออฟไลน์) — รอเชื่อมต่อกลับเข้าสู่ศาล...`);
       }
+      scheduleHostTransferIfOffline(room, p);
+      broadcastCourtUpdate(room);
+      scheduleRoomCleanupIfAllOffline(room);
     }
   });
 
@@ -1391,6 +2192,7 @@ function startConspiracyPickPhase(room) {
 
   room.conspiracySelections = {};
   const duration = 15;
+  room.conspiracyEndsAt = Date.now() + duration * 1000;
 
   broadcastLog(room.code, `🌀 **เจตนาร้าย (Conspiracy):** ผู้เล่นทุกคนกำลังเลือกหยิบการ์ดไต่สวนที่คว่ำอยู่ 1 ใบจากผู้เล่นทางซ้ายมือ...`);
   broadcastCourtUpdate(room);
@@ -1431,6 +2233,8 @@ function startConspiracyPickPhase(room) {
 
 function resolveConspiracyPicks(room) {
   clearTimeout(room.conspiracyTimer);
+  room.conspiracyTimer = null;
+  room.conspiracyEndsAt = null;
   room.conspiracyCatOwnerId = null;
 
   const alive = room.players.filter(p => p.isAlive);
@@ -1561,6 +2365,7 @@ function finishConfessionPhase(room) {
     clearInterval(room.confessionCountdownTimer);
     room.confessionCountdownTimer = null;
   }
+  room.confessionRemaining = 0;
   if (checkVictory(room)) return;
   if (room.activeTryalEffect || (room.tryalEffectQueue && room.tryalEffectQueue.length > 0)) {
     room.afterTryalQueueCallback = 'RESOLVE_NIGHT';
@@ -1573,6 +2378,7 @@ function finishConfessionPhase(room) {
 function startConfessionPhase(room) {
   room.phase = 'CONFESSION';
   let countdown = 10;
+  room.confessionRemaining = countdown;
 
   broadcastCourtUpdate(room); 
   broadcastLog(room.code, `🕯️ **ช่วงเวลาสารภาพบาป (The Confession)!** ผู้เล่นทุกคนมีเวลา 10 วินาทีเพื่อสารภาพบาป`);
@@ -1581,6 +2387,7 @@ function startConfessionPhase(room) {
   if (room.confessionCountdownTimer) clearInterval(room.confessionCountdownTimer);
   room.confessionCountdownTimer = setInterval(() => {
     countdown--;
+    room.confessionRemaining = Math.max(0, countdown);
     if (countdown <= 0) {
       finishConfessionPhase(room);
     }
@@ -1788,7 +2595,7 @@ function processNextTryalEffect(room) {
   if (effect.type === 'GRAVEDIGGER') {
     const eligible = room.players.filter(p => {
       if (p.socketId === actor.socketId) return false;
-      if (p.isDisconnected) return false; // ห้ามชุบชีวิตผู้เล่นที่หลุดการเชื่อมต่อออกจากห้องไปแล้ว
+      if (p.hasLeftRoom) return false; // ห้ามชุบชีวิตผู้เล่นที่กดออกจากห้องหรือถูกตัดสิทธิ์ไปแล้ว (แต่หากแค่จอมือถือดับยังชุบได้)
       const hasRevNonWitch = p.tryals.some(t => t && t.revealed && t.type !== 'WITCH');
       if (!hasRevNonWitch) return false;
       if (p.isAlive) return true;
@@ -1920,7 +2727,7 @@ function resolveCharlatanEffect(room, actor, targetSocketIds) {
 
 function resolveGravediggerEffect(room, actor, targetSocketId, tryalIndex, killAfter) {
   const target = room.players.find(p => p.socketId === targetSocketId);
-  if (!target || target.isDisconnected || target.socketId === actor.socketId) return;
+  if (!target || target.hasLeftRoom || target.socketId === actor.socketId) return;
   if (!target.tryals[tryalIndex] || !target.tryals[tryalIndex].revealed || target.tryals[tryalIndex].type === 'WITCH') return;
   if (!target.isAlive && target.isWitch) return;
 
@@ -2084,7 +2891,16 @@ function clearAllRoomTimers(room) {
   clearTimeout(room.nightActionTimer);
   clearTimeout(room.tryalEffectTimer);
   clearTimeout(room.stocksTimer);
+  clearTimeout(room.roomCleanupTimer);
   clearInterval(room.confessionCountdownTimer);
+  room.dawnTimer = null;
+  room.titubaTimer = null;
+  room.conspiracyTimer = null;
+  room.nightActionTimer = null;
+  room.tryalEffectTimer = null;
+  room.stocksTimer = null;
+  room.roomCleanupTimer = null;
+  room.confessionCountdownTimer = null;
 }
 
 function checkVictory(room) {
@@ -2094,9 +2910,11 @@ function checkVictory(room) {
   const buildGameOverPayload = (winner, reason) => {
     room.phase = 'GAMEOVER';
     clearAllRoomTimers(room);
-    return {
+    const payload = {
       winner,
       reason,
+      hostId: room.hostId,
+      roomCode: room.code,
       players: room.players.map(p => ({
         name: p.name,
         char: p.char ? p.char.th : 'ชาวเมือง',
@@ -2106,6 +2924,8 @@ function checkVictory(room) {
       })),
       log: room.gameLog || []
     };
+    room.lastGameOverPayload = payload;
+    return payload;
   };
 
   if (alive.length > 0 && alive.every(p => p.isWitch)) {
@@ -2130,11 +2950,13 @@ function checkVictory(room) {
 function runDawnSequence(room) {
   if (!room || room.phase === 'GAMEOVER') return;
   room.phase = 'DAWN';
+  room.dawnState = { step: 1, endsAt: Date.now() + 5000 };
   io.to(room.code).emit('dawn_step_1_sleep', { duration: 5, voiceText: "ทุกคนในหมู่บ้านหลับตา" });
 
   clearTimeout(room.dawnTimer);
   room.dawnTimer = setTimeout(() => {
     if (room.phase !== 'DAWN') return;
+    room.dawnState = { step: 2, endsAt: Date.now() + 7000 };
     const witches = room.players.filter(p => p.isWitch).map(w => ({ name: w.name, rank: w.witchRank }));
     room.players.forEach(p => {
       io.to(p.socketId).emit('dawn_step_2_witches_wake', { duration: 7, voiceText: "ทุกคนหลับตา แม่มดลืมตาเจอหน้ากัน", isWitch: p.isWitch, witchFriends: witches });
@@ -2144,6 +2966,7 @@ function runDawnSequence(room) {
       if (room.phase !== 'DAWN') return;
       const leadWitch = getActiveLeadWitch(room);
       const step3Duration = 15;
+      room.dawnState = { step: 3, endsAt: Date.now() + step3Duration * 1000 };
       const aliveTargets = room.players.filter(pl => pl.isAlive);
       room.players.forEach(p => {
         io.to(p.socketId).emit('dawn_step_3_black_cat', {
@@ -2163,6 +2986,8 @@ function runDawnSequence(room) {
       // หากแม่มดไม่เลือกภายในเวลาที่กำหนด ให้ระบบสุ่มวางแมวดำให้อัตโนมัติเพื่อไม่ให้เกมค้าง
       room.dawnTimer = setTimeout(() => {
         if (room.phase !== 'DAWN') return;
+        room.dawnTimer = null;
+        room.dawnState = null;
         const eligibleTargets = room.players.filter(pl => pl.isAlive && getEffectiveCharId(room, pl) !== 'mary');
         const fallbackTarget = eligibleTargets.length > 0
           ? eligibleTargets[Math.floor(Math.random() * eligibleTargets.length)]
@@ -2191,6 +3016,12 @@ function runDawnSequence(room) {
 
 function broadcastCourtUpdate(room) {
   const discardNonBlackCount = (room.discardPile || []).filter(c => c && c.type !== 'BLACK').length;
+  const pendingVictimPickAttackerId =
+    (room.pendingVictimPick && room.pendingVictimPick.prompted)
+      ? room.pendingVictimPick.attackerId
+      : null;
+  const pendingCurseAttackerId = room.pendingCurse ? room.pendingCurse.attackerId : null;
+  const awaitingTitubaId = room.awaitingTitubaReorder || null;
 
   room.players.forEach(receiver => {
     const activeTryalEffectType =
@@ -2208,6 +3039,8 @@ function broadcastCourtUpdate(room) {
     );
 
     const statePayload = {
+      code: room.code,
+      hostId: room.hostId,
       activePlayerIdx: room.activePlayerIdx,
       blackCatOwnerId: room.blackCatOwnerId,
       turnActionTaken: room.turnActionTaken,
@@ -2219,12 +3052,18 @@ function broadcastCourtUpdate(room) {
       activeTryalEffectType,
       awaitingVictimPick,
       awaitingConspiracyCat,
+      pendingVictimPickAttackerId,
+      pendingCurseAttackerId,
+      awaitingTitubaId,
       players: room.players.map(p => {
         const effInfo = getEffectiveCharInfo(room, p);
         const maxRedThreshold = (effInfo.id === 'george') ? 8 : 7;
         return {
           socketId: p.socketId,
           name: p.name || 'Unknown',
+          isHost: p.socketId === room.hostId,
+          isDisconnected: Boolean(p.isDisconnected),
+          hasLeftRoom: Boolean(p.hasLeftRoom),
           char: p.char || null,
           effectiveChar: effInfo.charObj || null,
           copiedFromName: effInfo.copiedFromName || null,
@@ -2256,4 +3095,5 @@ function broadcastLog(roomCode, msg) {
   io.to(roomCode).emit('court_log', { time, msg });
 }
 
-server.listen(3000, () => console.log('Salem 1692 Server ready: http://localhost:3000'));
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Salem 1692 Server ready: http://localhost:${PORT}`));
