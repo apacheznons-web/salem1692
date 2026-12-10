@@ -10,7 +10,17 @@ const io = new Server(server, {
   pingTimeout: 60000
 });
 
-app.use(express.static('public'));
+app.use(express.static('public', {
+  etag: false,
+  lastModified: false,
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.html')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
+  }
+}));
 
 const LOBBY_OFFLINE_REMOVE_MS = 3 * 60 * 1000;      // 3 นาทีในหน้า Lobby ก่อนตัดชื่อคนออฟไลน์ออกอัตโนมัติ
 const HOST_TRANSFER_LOBBY_MS = 60 * 1000;           // 60 วินาทีใน Lobby หาก Host ออฟไลน์จะโอนสิทธิ์ให้คนที่ยังออนไลน์
@@ -1214,7 +1224,8 @@ io.on('connection', (socket) => {
   });
 
   socket.on('update_lobby_options', ({ roomCode, options }) => {
-    const room = rooms[roomCode];
+    const code = ((roomCode || socket.roomCode || '') + '').toUpperCase().trim();
+    const room = rooms[code];
     const actorId = getActorId(socket);
     if (!room || room.phase !== 'LOBBY' || room.hostId !== actorId) return;
     room.options = {
@@ -1225,23 +1236,22 @@ io.on('connection', (socket) => {
         ...((options && options.specialTryals) || {})
       }
     };
-    io.to(roomCode).emit('options_updated', room.options);
-    io.to(roomCode).emit('update_room', buildLobbyPayload(room));
+    io.to(code).emit('options_updated', room.options);
+    io.to(code).emit('update_room', buildLobbyPayload(room));
   });
 
   socket.on('start_game', ({ roomCode, options }) => {
-    const room = rooms[roomCode];
+    const code = ((roomCode || socket.roomCode || '') + '').toUpperCase().trim();
+    const room = rooms[code];
+    if (!room) {
+      return socket.emit('error_msg', 'ไม่พบห้องนี้ (ห้องอาจถูกปิดไปแล้ว กรุณาสร้างห้องใหม่)');
+    }
     const actorId = getActorId(socket);
-    if (!room || room.hostId !== actorId) return;
+    if (room.hostId !== actorId) {
+      return socket.emit('error_msg', 'เฉพาะหัวหน้าห้องเท่านั้นที่สามารถกดเปิดศาลได้ (กรุณารีเฟรชหน้าเว็บ 1 ครั้ง)');
+    }
     if (room.phase !== 'LOBBY') return;
     if (room.players.length < 3) return socket.emit('error_msg', 'ต้องมีผู้เล่นอย่างน้อย 3 คนจึงจะเปิดศาลได้!');
-    const offlinePlayers = room.players.filter(p => p.isDisconnected);
-    if (offlinePlayers.length > 0) {
-      return socket.emit(
-        'error_msg',
-        `มีผู้เล่นออฟไลน์อยู่ (${offlinePlayers.map(p => p.name).join(', ')}) กรุณารอให้เชื่อมต่อกลับมา หรือกดปุ่มเตะออกก่อนเปิดศาล!`
-      );
-    }
 
     if (options) {
       room.options = {
@@ -1290,7 +1300,7 @@ io.on('connection', (socket) => {
       p.char = shuffledChars[idx % shuffledChars.length];
       p.charState = createInitialCharState();
       p.isAlive = true;
-      p.isDisconnected = false;
+      p.isDisconnected = Boolean(p.isDisconnected);
       p.hasLeftRoom = false;
       p.redPoints = 0;
       p.redCardsOnTable = [];
