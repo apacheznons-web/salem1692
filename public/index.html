@@ -408,6 +408,8 @@
       box-shadow: 0 3px 6px rgba(0,0,0,0.8), inset 0 1px 1px rgba(255,255,255,0.35);
       border: 1px solid rgba(0,0,0,0.6);
       display: inline-flex;
+      flex-wrap: wrap;
+      justify-content: center;
       align-items: center;
       gap: 5px;
       letter-spacing: 0.02em;
@@ -814,6 +816,7 @@
           <div class="flex items-center gap-3">
             <div class="flex items-center gap-2 text-[#e5caa2] text-xs font-cinzel font-bold tracking-wider">
               <span>📜 การ์ดในมือของท่าน (YOUR HAND)</span>
+              <span id="my-hand-count-badge" class="px-2 py-0.5 rounded bg-black/60 border border-amber-500/40 text-amber-300 text-[11px] font-mono">0/12 ใบ</span>
             </div>
             <!-- ป้ายตัวละครของเรา (คลิกดูความสามารถตัวเองได้) -->
             <button id="my-char-quick-badge" onclick="openCharacterModalBySocketId(myId)" class="hidden px-2.5 py-0.5 rounded bg-amber-900/50 hover:bg-amber-800/70 border border-amber-500/40 text-amber-200 text-[11px] font-cinzel transition cursor-pointer">
@@ -2349,6 +2352,7 @@
           const charInfo = getEffectiveCharInfo(room, p);
           const isGeorge = showChar && charInfo.effectiveChar && charInfo.effectiveChar.id === 'george';
           const maxRed = isGeorge ? 8 : 7;
+          const handCount = Number.isInteger(p.handCount) ? p.handCount : (Array.isArray(p.hand) ? p.hand.length : 0);
 
           const charName = (p.char && p.char.th) ? p.char.th : 'TOWN';
           const subLabel = (p.char && p.char.id === 'martha' && charInfo.effectiveChar && charInfo.copiedFrom)
@@ -2367,7 +2371,10 @@
                 <span>${p.isHost ? '👑 ' : ''}${escapeHtml(p.name || 'Unknown')}</span>
                 ${isCurrent ? '<span class="text-[9px] bg-black/50 px-1.5 py-0.5 rounded animate-pulse">🟢 เทิร์น</span>' : ''}
                 ${(p.isDisconnected && p.isAlive) ? '<span class="text-[9px] bg-amber-950/95 border border-amber-400/70 text-amber-200 px-1.5 py-0.5 rounded animate-pulse">📴 ออฟไลน์</span>' : ''}
-                <span id="pod-accuse-badge-${p.socketId}" class="bg-black/65 px-1.5 py-0.5 rounded text-[10px] font-mono border border-white/20">
+                <span id="pod-hand-badge-${p.socketId}" class="bg-black/65 px-1.5 py-0.5 rounded text-[10px] font-mono border ${handCount > 12 ? 'border-rose-400 text-rose-200' : 'border-amber-300/35 text-amber-200'}" title="การ์ดในมือ ${handCount} ใบ">
+                  🃏 ${handCount} ใบ
+                </span>
+                <span id="pod-accuse-badge-${p.socketId}" class="bg-black/65 px-1.5 py-0.5 rounded text-[10px] font-mono border border-white/20" title="ข้อกล่าวหาสะสม">
                   🩸 ${p.redPoints || 0}/${maxRed}
                 </span>
               </div>
@@ -2405,6 +2412,15 @@
         const handBox = document.getElementById('court-my-hand');
         if (!handBox) return;
         handBox.innerHTML = '';
+
+        const myHandCount = (me && Array.isArray(me.hand)) ? me.hand.length : 0;
+        const myHandCountBadge = document.getElementById('my-hand-count-badge');
+        if (myHandCountBadge) {
+          myHandCountBadge.innerText = `${myHandCount}/12 ใบ`;
+          myHandCountBadge.className = myHandCount > 12
+            ? 'px-2 py-0.5 rounded bg-rose-950 border border-rose-400 text-rose-200 text-[11px] font-mono animate-pulse'
+            : 'px-2 py-0.5 rounded bg-black/60 border border-amber-500/40 text-amber-300 text-[11px] font-mono';
+        }
 
         const limitWarning = document.getElementById('hand-limit-warning');
         const overLimit = me && me.hand && me.hand.length > 12;
@@ -3278,13 +3294,16 @@
       }
     });
 
-    socket.on('conspiracy_inspect_received_card', ({ fromPlayerName, cardType }) => {
+    socket.on('conspiracy_inspect_received_card', ({ fromPlayerName, cardType, slotIndex }) => {
       clearInterval(conspiracyPickInterval);
       document.getElementById('conspiracy-pick-left-modal').classList.add('hidden');
       document.getElementById('conspiracy-cat-modal').classList.add('hidden');
 
       const vis = getTryalVisual(cardType);
-      document.getElementById('conspiracy-inspect-desc').innerHTML = `ท่านได้รับการ์ดไต่สวน 1 ใบจาก <b class="text-amber-400">[${escapeHtml(fromPlayerName)}]</b>`;
+      const slotNote = Number.isInteger(slotIndex)
+        ? `<div class="text-[11px] text-emerald-300/90 mt-1">วางแทนลงใน <b>ช่องใบที่ ${slotIndex + 1}</b> บนกระดานของท่าน</div>`
+        : '';
+      document.getElementById('conspiracy-inspect-desc').innerHTML = `ท่านได้รับการ์ดไต่สวน 1 ใบจาก <b class="text-amber-400">[${escapeHtml(fromPlayerName)}]</b>${slotNote}`;
       const cardBox = document.getElementById('conspiracy-inspect-card');
       cardBox.className = `h-24 w-20 mx-auto rounded-xl border flex flex-col items-center justify-center font-cinzel ${vis.boxClass}`;
       cardBox.innerHTML = `
