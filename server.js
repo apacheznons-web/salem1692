@@ -297,6 +297,16 @@ function getNextWitchRank(room) {
   return maxRank + 1;
 }
 
+// ตรวจสอบว่าผู้เล่นยังมีชีวิตและถือการ์ด CONSTABLE ที่ยังคว่ำอยู่หรือไม่ (หากถูกหงายแล้วจะใช้สกิลวางค้อนไม่ได้ตามกฎ Salem 1692)
+function hasActiveConstableCard(player) {
+  return Boolean(
+    player &&
+    player.isAlive &&
+    Array.isArray(player.tryals) &&
+    player.tryals.some(t => t && t.type === 'CONSTABLE' && !t.revealed)
+  );
+}
+
 function getBasePlayableCards() {
   let deck = [];
   for (let i = 0; i < 35; i++) deck.push({ id: 'accusation', name: "Accusation (ข้อกล่าวหา)", type: "RED", val: 1, desc: "เพิ่มข้อกล่าวหา 1 คะแนน" });
@@ -659,7 +669,7 @@ function syncRejoinedPlayerState(room, player, socket) {
       name: p.name,
       hasAsylum: p.blueCards.some(b => b && b.id === 'asylum')
     }));
-    const isConstable = (player.tryals || []).some(t => t && t.type === 'CONSTABLE');
+    const isConstable = hasActiveConstableCard(player);
     socket.emit('night_sync', {
       subPhase: room.nightSubPhase,
       isWitch: player.isWitch,
@@ -1983,7 +1993,7 @@ io.on('connection', (socket) => {
     const actorId = getActorId(socket);
     if (!room || room.phase !== 'NIGHT' || room.nightSubPhase !== 'CONSTABLE') return;
     const sender = room.players.find(p => p.socketId === actorId);
-    if (!sender || !sender.isAlive || !sender.tryals.some(t => t && t.type === 'CONSTABLE')) return;
+    if (!hasActiveConstableCard(sender)) return;
 
     if (targetSocketId === actorId) return socket.emit('error_msg', 'ไม่สามารถวางค้อนคุ้มกันตัวเองได้!');
     if (targetSocketId === room.previousGavelTargetId) return socket.emit('error_msg', 'ไม่สามารถวางค้อนคุ้มกันคนเดิมซ้ำสองคืนติดกันได้!');
@@ -2005,7 +2015,7 @@ io.on('connection', (socket) => {
     const actorId = getActorId(socket);
     if (!room || room.phase !== 'NIGHT' || room.nightSubPhase !== 'CONSTABLE') return;
     const sender = room.players.find(p => p.socketId === actorId);
-    if (!sender || !sender.isAlive || !sender.tryals.some(t => t && t.type === 'CONSTABLE')) return;
+    if (!hasActiveConstableCard(sender)) return;
 
     clearTimeout(room.nightActionTimer);
     room.nightActionTimer = null;
@@ -2351,8 +2361,8 @@ function handleNight(room) {
 function proceedToConstablePhase(room) {
   room.nightSubPhase = 'CONSTABLE';
   
-  // สายตรวจที่ยังมีชีวิตอยู่สามารถวางค้อนคุ้มกันได้ ไม่ว่าการ์ด CONSTABLE จะถูกหงายแล้วหรือยังคว่ำอยู่ตามกฎ Salem 1692
-  const hasAliveConstable = room.players.some(p => p.isAlive && p.tryals.some(t => t && t.type === 'CONSTABLE'));
+  // เฉพาะสายตรวจที่ยังมีชีวิตอยู่และมีการ์ด CONSTABLE ที่ยังคว่ำอยู่เท่านั้นที่วางค้อนคุ้มกันได้ (หากถูกหงายแล้วจะหมดสิทธิ์ตามกฎ Salem 1692)
+  const hasAliveConstable = room.players.some(p => hasActiveConstableCard(p));
 
   if (hasAliveConstable) {
     broadcastLog(room.code, `🔨 สายตรวจกำลังลืมตาเพื่อปกป้องชาวเมือง...`);
@@ -2378,7 +2388,7 @@ function broadcastNightState(room) {
   }));
 
   room.players.forEach(p => {
-    const isConstable = p.tryals.some(t => t && t.type === 'CONSTABLE');
+    const isConstable = hasActiveConstableCard(p);
     io.to(p.socketId).emit('night_sync', {
       subPhase: room.nightSubPhase,
       isWitch: p.isWitch,
@@ -2506,6 +2516,10 @@ function revealTryalCard(room, target, tryalIdx, revealerSocketId, source = 'ACC
   if (card.type === 'WITCH') {
     killPlayer(room, target, "ถูกเปิดโปงว่าเป็นแม่มด");
     return;
+  }
+
+  if (card.type === 'CONSTABLE') {
+    broadcastLog(room.code, `🔨 การ์ด **Constable (สายตรวจ)** ถูกเปิดเผยแล้ว! บทบาทสายตรวจจะไม่สามารถวางค้อนคุ้มกันในคืนรัตติกาลได้อีก (เว้นแต่การ์ดจะถูกคว่ำกลับ)`);
   }
 
   const isLastCard = target.tryals.every(t => t && t.revealed);
