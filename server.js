@@ -549,7 +549,7 @@ function eliminateDisconnectedPlayer(room, p, reasonText) {
         room.afterTryalQueueCallback = 'CONSPIRACY_PICK';
         processNextTryalEffect(room);
         return;
-      } else if (!room.conspiracyCatOwnerId) {
+      } else if (!room.conspiracyCatOwnerId && room.conspiracyEndsAt) {
         const alive = room.players.filter(pl => pl.isAlive);
         if (alive.length <= 1 || alive.every(ap => room.conspiracySelections[ap.socketId] !== undefined)) {
           clearTimeout(room.conspiracyTimer);
@@ -686,7 +686,7 @@ function syncRejoinedPlayerState(room, player, socket) {
       socket.emit('prompt_conspiracy_cat_reveal', {
         tryals: player.tryals.map((t, idx) => ({ index: idx, revealed: t.revealed }))
       });
-    } else if (!room.conspiracyCatOwnerId && player.isAlive) {
+    } else if (!room.conspiracyCatOwnerId && room.conspiracyEndsAt && player.isAlive) {
       const alive = room.players.filter(p => p.isAlive);
       const myAliveIdx = alive.findIndex(p => p.socketId === player.socketId);
       if (myAliveIdx !== -1) {
@@ -1929,7 +1929,7 @@ io.on('connection', (socket) => {
   socket.on('submit_conspiracy_pick', ({ roomCode, tryalIndex }) => {
     const room = rooms[roomCode];
     const actorId = getActorId(socket);
-    if (!room || room.phase !== 'CONSPIRACY' || room.conspiracyCatOwnerId) return;
+    if (!room || room.phase !== 'CONSPIRACY' || room.conspiracyCatOwnerId || !room.conspiracyEndsAt) return;
 
     const alive = room.players.filter(p => p.isAlive);
     const myAliveIdx = alive.findIndex(p => p.socketId === actorId);
@@ -2256,7 +2256,7 @@ function resolveConspiracyPicks(room) {
 
     if (chosenIdx === undefined || chosenIdx < 0 || !leftP.tryals[chosenIdx] || leftP.tryals[chosenIdx].revealed) {
       const unrevIndices = leftP.tryals
-        .map((t, i) => (!t.revealed ? i : -1))
+        .map((t, i) => (t && !t.revealed ? i : -1))
         .filter(i => i !== -1);
       if (unrevIndices.length > 0) {
         chosenIdx = unrevIndices[Math.floor(Math.random() * unrevIndices.length)];
@@ -2275,26 +2275,48 @@ function resolveConspiracyPicks(room) {
     }
   });
 
+  // ดึงการ์ดที่ถูกเพื่อนทางขวามือหยิบออกไป โดยเว้นเป็น slot ว่าง (null) ไว้ที่ตำแหน่งเดิม เพื่อไม่ให้ใบอื่นเลื่อนตำแหน่ง
   shiftedInfo.forEach(s => {
-    const idxInFrom = s.from.tryals.indexOf(s.card);
+    const idxInFrom = (s.from.tryals[s.chosenIdx] === s.card)
+      ? s.chosenIdx
+      : s.from.tryals.indexOf(s.card);
     if (idxInFrom !== -1) {
-      s.from.tryals.splice(idxInFrom, 1);
+      s.from.tryals[idxInFrom] = null;
     }
   });
 
+  // นำการ์ดที่ได้จากเพื่อนทางซ้ายมือ วางเสียบแทนลงใน slot ว่างที่ถูกเพื่อนอีกคนหยิบออกไป (ไม่ต่อท้ายขวาสุด)
   shiftedInfo.forEach(s => {
-    s.to.tryals.push(s.card);
+    const emptySlotIdx = s.to.tryals.findIndex(t => t === null);
+    let placedSlotIdx;
+    if (emptySlotIdx !== -1) {
+      s.to.tryals[emptySlotIdx] = s.card;
+      placedSlotIdx = emptySlotIdx;
+    } else {
+      s.to.tryals.push(s.card);
+      placedSlotIdx = s.to.tryals.length - 1;
+    }
+
     if (s.card.type === 'WITCH') {
       s.to.isWitch = true;
       if (!s.to.witchRank) s.to.witchRank = getNextWitchRank(room);
     }
     io.to(s.to.socketId).emit('conspiracy_inspect_received_card', {
       fromPlayerName: s.from.name,
-      cardType: s.card.type
+      cardType: s.card.type,
+      slotIndex: placedSlotIdx
     });
   });
 
+  // ป้องกันกรณีพิเศษที่มี slot ว่างตกค้าง (เช่น ผู้เล่นซ้ายมือไม่มีการ์ดคว่ำเหลือให้หยิบ) ไม่ให้มีค่า null ค้างในอาเรย์
+  alive.forEach(p => {
+    if (p.tryals.some(t => t === null)) {
+      p.tryals = p.tryals.filter(t => t !== null);
+    }
+  });
+
   room.conspiracySelections = {};
+  broadcastCourtUpdate(room);
 
   room.conspiracyTimer = setTimeout(() => {
     if (room.phase !== 'CONSPIRACY') return;
@@ -2701,26 +2723,29 @@ function resolveCharlatanEffect(room, actor, targetSocketIds) {
     return;
   }
 
+  const extractedSlots = [];
   const extractedCards = [];
   chosenPlayers.forEach(p => {
-    const unrevIndices = p.tryals.map((t, i) => (!t.revealed ? i : -1)).filter(i => i !== -1);
+    const unrevIndices = p.tryals.map((t, i) => (t && !t.revealed ? i : -1)).filter(i => i !== -1);
     const randIdx = unrevIndices[Math.floor(Math.random() * unrevIndices.length)];
-    const removedCard = p.tryals.splice(randIdx, 1)[0];
-    extractedCards.push(removedCard);
+    extractedCards.push(p.tryals[randIdx]);
+    p.tryals[randIdx] = null;
+    extractedSlots.push({ player: p, slotIdx: randIdx });
   });
 
   shuffleArray(extractedCards);
 
-  chosenPlayers.forEach(p => {
+  extractedSlots.forEach(({ player: p, slotIdx }) => {
     const newCard = extractedCards.pop();
-    p.tryals.push(newCard);
+    p.tryals[slotIdx] = newCard;
     if (newCard.type === 'WITCH') {
       p.isWitch = true;
       if (!p.witchRank) p.witchRank = getNextWitchRank(room);
     }
     io.to(p.socketId).emit('conspiracy_inspect_received_card', {
       fromPlayerName: `การสับไพ่ Charlatan (${actor.name})`,
-      cardType: newCard.type
+      cardType: newCard.type,
+      slotIndex: slotIdx
     });
   });
 
@@ -3083,6 +3108,7 @@ function broadcastCourtUpdate(room) {
           isWitch: p.socketId === receiver.socketId ? p.isWitch : undefined, 
           redPoints: p.redPoints || 0,
           blueCards: p.blueCards || [],
+          handCount: (p.hand || []).length,
           hand: p.socketId === receiver.socketId ? (p.hand || []) : new Array((p.hand || []).length).fill({ name: '?' }),
           tryals: (p.tryals || []).map(t => ({ 
             revealed: t ? t.revealed : false, 
